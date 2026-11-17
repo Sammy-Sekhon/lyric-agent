@@ -15,6 +15,7 @@ Speech recognition supplies all timestamps; the LLM never writes times.
 """
 import difflib
 import json
+import threading
 import time
 from .align import align_lines, to_lrc
 from .core import parse_lyrics, strip_timing, validate_translation
@@ -81,6 +82,11 @@ a bilingual lyric artifact. Work in this order:
    which carry the album audio. Music videos often add intros or skits that break timing.
    Never pick a different song, a cover, a lyric video by an unrelated channel, a reaction,
    or a compilation to obtain a match.
+   The user's browser checks which search results actually play here; videos whose owners
+   block embedding are removed from your results before you see them. If a search returns no
+   playable video, you may try one different query (e.g. "<artist> <title> audio" or the
+   "Artist - Topic" upload). If no playable video of the song exists, stop and say so briefly;
+   do not translate a song that cannot be played.
 4. validate_lyrics, then translate the whole song.
 If the song cannot be found, stop and explain plainly what was missing.
 ''' + TRANSLATE_RULES
@@ -131,6 +137,33 @@ TOOLS = [FETCH_TOOL] + SHARED_TOOLS
 DISCOVER_TOOLS = SEARCH_TOOLS + SHARED_TOOLS
 
 MAX_SEARCHES = 3
+MAX_BLOCKED = 4  # blocked videos tolerated per job before handing back to the user
+GIVE_UP = ('None of the videos found for this song can be played in this app (their owners block embedding). '
+           'Try another song, or use your own audio file.')
+
+
+class NeedsUserInput(Exception):
+    """The agent stopped early and needs the user to choose something else (no tokens wasted)."""
+
+
+class PlaybackGate:
+    """Lets a running agent wait for the browser to report whether an embed plays."""
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.results = {}
+
+    def report(self, video_id, playable, code):
+        with self.cond:
+            self.results[video_id] = {'playable': playable, 'code': code}
+            self.cond.notify_all()
+
+    def wait(self, video_id, timeout=30):
+        return self.wait_many([video_id], timeout)[video_id]
+
+    def wait_many(self, video_ids, timeout=30):
+        with self.cond:
+            self.cond.wait_for(lambda: all(v in self.results for v in video_ids), timeout)
+            return {v: self.results.get(v, {'playable': None, 'code': None}) for v in video_ids}
 MAX_TRANSCRIPT_WORDS = 1500
 SEGMENT_SIMILARITY = 0.5
 MAX_LINE_WORDS = 14
@@ -144,9 +177,12 @@ def short_text(value, limit=200):
 
 
 class Agent:
-    def __init__(self, model, lyrics, store, emit=lambda event: None, videos=None, listener=None):
+    def __init__(self, model, lyrics, store, emit=lambda event: None, videos=None, listener=None, verify=None):
         self.model, self.lyrics, self.store, self.emit = model, lyrics, store, emit
         self.videos = videos
+        # verify([video_id, ...]) -> {video_id: {'playable': True/False/None, 'code': int|None}}.
+        # The user's browser answers (YouTube owner blocks only show up there). None = no check.
+        self.verify = verify
         self.listener = listener if listener is not None and listener.available else None
 
     def _listen_tools(self):
@@ -176,7 +212,7 @@ class Agent:
         messages = [{'role': 'system', 'content': DISCOVER_SYSTEM + (LISTEN_RULES if self.listener else '')},
                     {'role': 'user', 'content': json.dumps(request, ensure_ascii=False)}]
         return self._loop(messages, SEARCH_TOOLS + SHARED_TOOLS + self._listen_tools(),
-                          {'mode': 'discover', 'target': target, 'records': {}, 'videos': {},
+                          {'mode': 'discover', 'target': target, 'records': {}, 'videos': {}, 'blocked': [],
                            'lyric_searches': 0, 'video_searches': 0, 'title': title, 'artist': artist},
                           turns=20, seconds=300)
 
@@ -201,6 +237,10 @@ class Agent:
             if not calls:
                 unfinished += 1
                 text = (message.get('content') or '').strip()
+                if state.get('blocked') and state['record'] is None and state['music'] is None:
+                    # After blocked videos, a plain answer means the agent gave up: hand back now.
+                    self.emit({'kind': 'stopped', 'message': 'Stopped before translating', 'tokens': usage_total})
+                    raise NeedsUserInput(GIVE_UP)
                 if unfinished >= 2:
                     raise ValueError('Agent stopped without saving: ' + (text[:500] or 'no explanation given.'))
                 self.emit({'kind': 'notice', 'message': 'Agent returned before saving; requesting completion.'})
@@ -219,6 +259,11 @@ class Agent:
                     if name not in names:
                         raise ValueError('Unknown tool.')
                     result, summary = self._dispatch(name, args, state)
+                except NeedsUserInput:
+                    self.emit({'kind': 'tool_result', 'tool': name, 'ok': False,
+                               'message': 'Blocked by its owner too; no playable video left to try.'})
+                    self.emit({'kind': 'stopped', 'message': 'Stopped before translating', 'tokens': usage_total})
+                    raise
                 except (ValueError, TypeError, KeyError) as exc:
                     result = {'error': str(exc)}
                 self.emit({'kind': 'tool_result', 'message': result.get('error', summary),
@@ -293,7 +338,22 @@ class Agent:
         if state['video_searches'] >= MAX_SEARCHES:
             raise ValueError('Video search budget used. Choose from earlier results.')
         state['video_searches'] += 1
-        videos = self.videos.search(short_text(args['query']))
+        found = self.videos.search(short_text(args['query']))
+        blocked = self.store.blocked_videos(v['video_id'] for v in found) | set(state['blocked'])
+        videos = [v for v in found if v['video_id'] not in blocked]
+        if self.verify and videos:
+            # One browser check for every candidate: blocked retries cost no model turns.
+            self.emit({'kind': 'probe', 'message': f'Checking which of {len(videos)} videos play here…',
+                       'videos': [{'id': v['video_id'], 'title': v['title'], 'channel': v['channel'],
+                                   'duration': v['duration']} for v in videos]})
+            verdicts = self.verify([v['video_id'] for v in videos])
+            for v in videos:
+                verdict = verdicts.get(v['video_id']) or {}
+                v['plays_here'] = verdict.get('playable')
+                if verdict.get('playable') is False:
+                    self.store.block_video(v['video_id'], verdict.get('code'))
+                    state['blocked'].append(v['video_id'])
+            videos = [v for v in videos if v['plays_here'] is not False]
         target = float(record.get('duration') or 0) if record else 0
         timed = [(rid, float(row.get('duration') or 0)) for rid, row in state['records'].items() if row.get('has_timestamps')]
         rows = []
@@ -305,7 +365,18 @@ class Agent:
                 'timed_lyrics_record_ids_within_2s': [rid for rid, length in timed
                                                       if length > 0 and abs(video['duration'] - length) <= 2]})
         close = sum(1 for row in rows if row['duration_difference'] is not None and row['duration_difference'] <= 2)
-        return {'results': rows}, f'{len(rows)} video(s)' + (f', {close} within 2 s' if record else '')
+        if state['blocked'] and not state['videos'] and (state['video_searches'] >= 2 or not found):
+            # Every candidate from two searches is blocked here: stop before translating.
+            raise NeedsUserInput(GIVE_UP)
+        result = {'results': rows}
+        hidden = len(found) - len(videos)
+        if hidden:
+            result['note'] = f'{hidden} video(s) hidden because their owners block embedding in this app.'
+        if not videos and found:
+            result['note'] = ('Every video from this search is blocked here. Try ONE different query, '
+                              'or stop if the song has no other uploads.')
+        return result, f'{len(rows)} video(s)' + (f', {close} within 2 s' if record else '') + \
+            (f', {hidden} blocked hidden' if hidden else '')
 
     def _select(self, args, state):
         if set(args) != {'lyrics_record_id', 'video_id'}:
@@ -325,7 +396,9 @@ class Agent:
         if record_id is None:
             state['record'] = None
             self.emit({'kind': 'selection', 'message': f"{state['title']} — {state['artist']} with "
-                       f"“{video['title']}” ({video['channel']}), no lyric record", 'music': music, 'timed': False})
+                       f"“{video['title']}” ({video['channel']}), no lyric record", 'music': music, 'timed': False,
+                       'verify': self.verify is not None})
+            self._check_playable(video_id, state)
             return ({'selected': True, 'lyrics': None, 'timed': False,
                      'video': {k: video[k] for k in ('video_id', 'title', 'channel', 'duration')},
                      'next': 'transcribe_audio, then segment_transcript'}, 'Recording selected · no lyric record')
@@ -357,11 +430,36 @@ class Agent:
         record['music'] = music
         state['record'] = record
         self.emit({'kind': 'selection', 'message': f"{record['trackName']} — {record['artistName']} with "
-                   f"“{video['title']}” ({video['channel']})", 'music': music, 'timed': timed})
+                   f"“{video['title']}” ({video['channel']})", 'music': music, 'timed': timed,
+                   'verify': self.verify is not None})
+        self._check_playable(video_id, state)
         result = {'selected': True, 'timed': timed, 'duration_difference': round(delta, 1), 'notes': notes,
                   'lyrics': {k: record.get(k) for k in ('id', 'trackName', 'artistName', 'albumName')},
                   'video': {k: video[k] for k in ('video_id', 'title', 'channel', 'duration')}}
         return result, ('Timed match' if timed else 'Reading-only') + f' · Δ {delta:.1f} s'
+
+    def _check_playable(self, video_id, state):
+        """Ask the user's browser whether this embed plays here, before spending tokens on it."""
+        if self.verify is None:
+            return
+        self.emit({'kind': 'progress', 'message': 'Checking that the video plays here…'})
+        verdict = (self.verify([video_id]) or {}).get(video_id) or {}
+        if verdict.get('playable') is not False:
+            if verdict.get('playable') is None:
+                self.emit({'kind': 'notice', 'message': 'No browser confirmed playback; continuing unverified.'})
+            return
+        self.store.block_video(video_id, verdict.get('code'))
+        state['blocked'].append(video_id)
+        state['videos'].pop(video_id, None)
+        state['music'] = state['record'] = state['transcript'] = None
+        state['lines'] = state['validated'] = None
+        state['listened'] = False
+        remaining = len(state['videos'])
+        if len(state['blocked']) >= MAX_BLOCKED or (remaining == 0 and state['video_searches'] >= MAX_SEARCHES):
+            raise NeedsUserInput(GIVE_UP)
+        raise ValueError(f'The owner blocks this video from playing in this app (YouTube error {verdict.get("code")}). '
+                         f'{remaining} other candidate video(s) remain: select another of the same song'
+                         + (', or search again.' if state['video_searches'] < MAX_SEARCHES else '.'))
 
     # ---------- listening branch ----------
     def _transcribe(self, args, state):

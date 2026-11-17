@@ -99,6 +99,22 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12l7 7 7-7"/></svg>Back to the current line
     </button>
 
+    <aside id="explain" class="explain" hidden aria-label="Line explanation">
+      <div class="explain-head">
+        <span class="kicker">Line explained</span>
+        <button type="button" id="explain-close" class="icon-btn" aria-label="Close explanation">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+      <blockquote id="explain-line"><p class="orig" dir="auto"></p><p class="trans" dir="auto"></p></blockquote>
+      <div id="explain-body" class="explain-body" aria-live="polite"></div>
+      <div id="explain-sources" class="explain-sources"></div>
+      <div class="explain-foot">
+        <span id="explain-badge" class="pill" hidden></span>
+        <button type="button" id="explain-lookup" class="ghost small" hidden>Check Wikipedia</button>
+      </div>
+    </aside>
+
     <footer class="transport">
       <button type="button" id="play" class="play" disabled aria-label="Play">
         <svg class="i-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>

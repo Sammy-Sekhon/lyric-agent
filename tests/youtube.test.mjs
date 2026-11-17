@@ -4,13 +4,14 @@ import {YouTubePlayer} from '../static/youtube-player.mjs';
 import {activeLineId} from '../static/music-player.mjs';
 
 class Host{constructor(){this.children=[];this.hidden=true;this.ownerDocument={createElement:()=>({})};}replaceChildren(...c){this.children=c;}}
-function fakeYT({error}={}){
+function fakeYT({error,playError}={}){
   const made=[];
   class Player{
     constructor(mount,options){this.options=options;this.time=0;this.state=-1;this.destroyed=false;made.push(this);
       queueMicrotask(()=>error?options.events.onError({data:error}):options.events.onReady({}));}
     getCurrentTime(){return this.time;}getPlayerState(){return this.state;}getDuration(){return 205;}
-    playVideo(){this.state=1;}pauseVideo(){this.state=2;}seekTo(s){this.time=s;}destroy(){this.destroyed=true;}
+    playVideo(){this.state=1;queueMicrotask(()=>playError?this.options.events.onError({data:playError}):this.options.events.onStateChange({data:1}));}
+    pauseVideo(){this.state=2;}seekTo(s){this.time=s;}destroy(){this.destroyed=true;}mute(){this.muted=true;}unMute(){this.muted=false;}
   }
   return {YT:{Player},made};
 }
@@ -55,4 +56,14 @@ test('highlighting requires the same provider and video',()=>{
   const withAlt={...link,alternates:[{id:'ZYXWVUTSRQP'}]};
   assert.equal(activeLineId(lines,3,withAlt,'ZYXWVUTSRQP','youtube'),'a');
   assert.equal(activeLineId(lines,3,{provider:'local_audio',id:'h',alternates:[{id:'x'}]},'x','local_audio'),null);
+});
+test('probe detects owner blocks that only appear once playback starts',async()=>{
+  const {p,made}=setup({playError:150});await p.select(music);
+  assert.deepEqual(await p.probe(),{playable:false,code:150});
+  assert.equal(made[0].muted,false);assert.equal(made[0].time,0);
+});
+test('probe confirms playable videos, then pauses, rewinds and unmutes',async()=>{
+  const {p,made}=setup();await p.select(music);
+  assert.deepEqual(await p.probe(),{playable:true,code:null});
+  assert.equal(made[0].state,2);assert.equal(made[0].time,0);assert.equal(made[0].muted,false);
 });

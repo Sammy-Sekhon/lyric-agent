@@ -91,6 +91,9 @@ class Store:
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
             db.execute('CREATE TABLE IF NOT EXISTS artifacts (id TEXT PRIMARY KEY, cache_key TEXT UNIQUE, created TEXT, payload TEXT)')
+            # Videos whose owners refused embedding in this app (YouTube 100/101/150).
+            db.execute('CREATE TABLE IF NOT EXISTS blocked_videos (video_id TEXT PRIMARY KEY, code INTEGER, created TEXT)')
+            db.execute('CREATE TABLE IF NOT EXISTS explanations (cache_key TEXT PRIMARY KEY, created TEXT, payload TEXT)')
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=10)
@@ -131,6 +134,30 @@ class Store:
         with self.connect() as db:
             row = db.execute('SELECT payload FROM artifacts WHERE id=?', (artifact_id,)).fetchone()
         return json.loads(row[0]) if row else None
+
+    def block_video(self, video_id, code=None):
+        with self.connect() as db:
+            db.execute('INSERT OR REPLACE INTO blocked_videos VALUES (?, ?, ?)',
+                       (video_id, code, datetime.now(timezone.utc).isoformat()))
+
+    def blocked_videos(self, ids):
+        ids = list(ids)
+        if not ids:
+            return set()
+        with self.connect() as db:
+            rows = db.execute(f"SELECT video_id FROM blocked_videos WHERE video_id IN ({','.join('?' * len(ids))})", ids)
+            return {row[0] for row in rows}
+
+    def get_explanation(self, key):
+        with self.connect() as db:
+            row = db.execute('SELECT payload FROM explanations WHERE cache_key=?', (key,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def save_explanation(self, key, payload):
+        with self.connect() as db:
+            db.execute('INSERT OR REPLACE INTO explanations VALUES (?, ?, ?)',
+                       (key, datetime.now(timezone.utc).isoformat(), json.dumps(payload, ensure_ascii=False)))
+        return payload
 
     def list(self):
         with self.connect() as db:

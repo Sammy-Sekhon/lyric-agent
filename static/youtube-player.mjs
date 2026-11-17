@@ -17,7 +17,7 @@ export function loadYouTubeApi(win=globalThis.window,doc=globalThis.document){
 export class YouTubePlayer{
   constructor(host,onChange=()=>{},onError=()=>{},{load=loadYouTubeApi,every=(f,ms)=>setInterval(f,ms),stop=id=>clearInterval(id),origin=globalThis.location?.origin}={}){
     this.host=host;this.onChange=onChange;this.onError=onError;this.load=load;this.every=every;this.stop=stop;this.origin=origin;
-    this.player=null;this.track=null;this.loading=false;this.timer=null;this.pending=null;this.duration=0;this.generation=0;
+    this.player=null;this.track=null;this.loading=false;this.timer=null;this.pending=null;this.duration=0;this.generation=0;this.probing=null;
   }
   snapshot(){
     const p=this.track&&this.player;const seconds=p?Number(p.getCurrentTime?.()):0;const state=p?p.getPlayerState?.():-1;
@@ -43,8 +43,10 @@ export class YouTubePlayer{
         this.player=new YT.Player(mount,{videoId:music.id,host:'https://www.youtube-nocookie.com',width:'100%',height:'100%',
           playerVars:{playsinline:1,rel:0,modestbranding:1,origin:this.origin},
           events:{onReady:()=>{ready=true;clearTimeout(timer);resolve();},
-            onStateChange:()=>this.changed(),
-            onError:event=>{const text=ERRORS[event?.data]||'YouTube could not play this video.';if(ready)this.onError(text);else{clearTimeout(timer);reject(Object.assign(Error(text),{code:event?.data}));}}}});
+            onStateChange:event=>{if(this.probing&&event?.data===1)this.probing({playable:true,code:null});this.changed();},
+            onError:event=>{const text=ERRORS[event?.data]||'YouTube could not play this video.';
+              if(this.probing)this.probing({playable:false,code:event?.data});
+              else if(ready)this.onError(text);else{clearTimeout(timer);reject(Object.assign(Error(text),{code:event?.data}));}}}});
       });
       const reported=Number(this.player.getDuration?.());
       this.duration=reported>0?reported:Number(music.duration)||0;
@@ -53,6 +55,24 @@ export class YouTubePlayer{
       return this.track;
     }catch(e){if(generation===this.generation)this.clear();throw e;}
     finally{if(generation===this.generation){this.loading=false;this.pending=null;this.changed();}}
+  }
+  // Owners' embed blocks (101/150) only surface once playback starts, so start it muted,
+  // wait for "playing" or an error, then pause, rewind and unmute. Resolves {playable, code};
+  // playable is null if YouTube gave no answer in time.
+  probe(timeout=8000){
+    if(!this.track||!this.player)return Promise.resolve({playable:false,code:null});
+    const p=this.player;
+    return new Promise(resolve=>{
+      const finish=result=>{
+        if(this.probing!==finish)return;
+        this.probing=null;clearTimeout(timer);
+        try{p.pauseVideo();p.seekTo(0,true);p.unMute();}catch{}
+        this.changed();resolve(result);
+      };
+      const timer=setTimeout(()=>finish({playable:null,code:null}),timeout);
+      this.probing=finish;
+      try{p.mute();p.playVideo();}catch{finish({playable:null,code:null});}
+    });
   }
   async toggle(){
     if(!this.track||this.loading)throw Error('No video is loaded yet.');
@@ -63,6 +83,7 @@ export class YouTubePlayer{
   seek(seconds){if(this.track&&Number.isFinite(seconds)){this.player.seekTo(Math.max(0,Math.min(this.duration||seconds,seconds)),true);this.changed();}}
   clear(){
     this.generation++;if(this.timer!==null)this.stop(this.timer);this.timer=null;
+    this.probing?.({playable:null,code:null});
     try{this.player?.destroy?.();}catch{}
     this.player=null;this.track=null;this.duration=0;this.loading=false;this.pending=null;
     if(this.host){this.host.replaceChildren();this.host.hidden=true;}

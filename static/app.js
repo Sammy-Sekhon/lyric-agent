@@ -8,7 +8,7 @@ let track=null,selectedLyrics=null,artifact=null,running=false,choosing=false,se
 // Lyric view state.
 let rowsById=new Map(),activeId,nextId,followPausedAt=0,ticking=false;
 const FOLLOW_PAUSE_MS=5000;
-const STEP={search_lyrics:'Searching the lyric catalog',search_music_video:'Looking for a matching recording',select_recording:'Pairing lyrics with a recording',fetch_lyrics:'Fetching lyrics',transcribe_audio:'Listening to the song on this computer',align_lyrics:'Lining the lyrics up with the vocals',segment_transcript:'Writing lyric lines from what was heard',validate_lyrics:'Reading every line',validate_translation:'Checking the translation',save_translation:'Saving your translation'};
+const STEP={search_lyrics:'Searching the lyric catalog',search_music_video:'Looking for a matching recording',select_recording:'Pairing lyrics with a recording',fetch_lyrics:'Fetching lyrics',transcribe_audio:'Listening to the song on this computer',align_lyrics:'Lining the lyrics up with the vocals',segment_transcript:'Writing lyric lines from what was heard',validate_lyrics:'Reading every line',wikipedia_search:'Searching Wikipedia',wikipedia_page:'Reading Wikipedia',validate_translation:'Checking the translation',save_translation:'Saving your translation'};
 const TIMING={lrclib:['Synced','Line timestamps from LRCLIB'],aligned:['Auto-synced','Timed by listening to the audio on this computer'],transcribed:['Transcribed','Lyrics and timing heard by on-device speech recognition; expect misheard words'],none:['Unsynced','No timestamps for this recording; lyrics will not follow playback']};
 let localFile=null;
 const canListen=()=>!!status.transcription?.available;
@@ -120,6 +120,7 @@ function progressView(title,artist,target){
   stage(box);
 }
 function renderLyrics(data){
+  closeExplain();
   document.querySelector('.stage').classList.remove('bare');const box=$('lyric-lines');rowsById=new Map();activeId=nextId=undefined;followPausedAt=0;
   box.classList.remove('is-empty');box.classList.toggle('untimed',data.timing!=='timed');box.replaceChildren();
   const lang=languages[data.target]||'';
@@ -128,6 +129,10 @@ function renderLyrics(data){
     const orig=element('p',line.original,'orig');orig.dir='auto';
     const trans=element('p',line.translation,'trans');trans.dir='auto';trans.lang=lang;
     row.append(orig,trans);
+    const ask=element('button',null,'explain-btn');ask.type='button';ask.title='Explain this line';ask.setAttribute('aria-label',`Explain: ${line.original}`);
+    ask.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.9 5.6L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.4z"/></svg>';
+    ask.onclick=e=>{e.stopPropagation();openExplain(line);};ask.onkeydown=e=>e.stopPropagation();
+    row.append(ask);
     if(line.start!=null&&data.timing==='timed'){row.append(element('span',null,'bar'));row.tabIndex=0;row.title=`Play from ${time(line.start)}`;row.onclick=()=>seekToLine(line);row.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();seekToLine(line);}};}
     box.append(row);rowsById.set(line.id,row);
   }
@@ -167,6 +172,33 @@ async function playVideo(music){
   }catch(e){message(e.message);setNow('Video unavailable','Use your own audio file, or run the agent again');$('cover').hidden=false;}
   finally{controls();updatePlayer(source.snapshot());}
 }
+// The agent waits for these verdicts: owner embed blocks only show up in the browser.
+const verdicts=new Map();let probing=Promise.resolve();
+async function checkPlayable(video){
+  if(verdicts.has(video.id))return verdicts.get(video.id);
+  let verdict;
+  try{await youtube.select(video);verdict=await youtube.probe();}
+  catch(e){verdict=EMBED_REFUSED.has(e.code)||e.code===100?{playable:false,code:e.code}:{playable:null,code:null};}
+  if(verdict.playable!==null)verdicts.set(video.id,verdict);
+  return verdict;
+}
+async function report(jobId,videoId,verdict){try{await api(`/api/jobs/${jobId}/playback`,{video_id:videoId,...verdict});}catch{}}
+async function probeMany(videos,jobId){
+  await probing;useSource(youtube);$('cover').hidden=true;controls();
+  for(const [i,video] of videos.entries()){
+    setNow('Checking which videos play here…',`${i+1} of ${videos.length} · ${video.channel}`);
+    await report(jobId,video.id,await checkPlayable(video));
+  }
+  youtube.clear();$('cover').hidden=false;setNow('Choosing a recording…','Only videos that play here are offered to the agent');controls();
+}
+async function probeVideo(music,jobId){
+  await probing;useSource(youtube);$('cover').hidden=true;setNow(music.title,music.channel);controls();
+  const verdict=await checkPlayable(music);
+  await report(jobId,music.id,verdict);
+  if(verdict.playable===false){youtube.clear();setNow('Blocked by the video’s owner','The agent is looking for another upload…');$('cover').hidden=false;}
+  else{try{await youtube.select(music);}catch(e){if(!/replaced/.test(e.message))message(e.message);}}
+  controls();updatePlayer(source.snapshot());
+}
 async function openArtifact(data){
   showArtifact(data);
   if(data.music?.provider==='youtube')await playVideo(data.music);
@@ -180,12 +212,13 @@ function eventText(e){
   if(e.kind==='selection')return `Chose ${e.message}`;
   if(e.kind==='complete')return `Saved · ${e.tokens} tokens · ${e.seconds} s`;
   if(e.kind==='progress')return e.message;
+  if(e.kind==='stopped')return `${e.message} · ${e.tokens} tokens used`;
   return e.message;
 }
 function renderEvents(events){
   const lastProgress=events.findLastIndex(e=>e.kind==='progress');
   const shown=events.filter((e,i)=>e.kind!=='tool'&&(e.kind!=='progress'||i===lastProgress));
-  $('events').replaceChildren(...shown.map(e=>element('li',eventText(e),e.ok===false?'error':e.kind==='selection'?'selection':e.kind==='complete'?'done':e.kind==='tool_result'?'ok':'')));
+  $('events').replaceChildren(...shown.map(e=>element('li',eventText(e),e.ok===false?'error':e.kind==='selection'?'selection':e.kind==='complete'||e.kind==='stopped'?'done':e.kind==='tool_result'?'ok':'')));
   $('events').scrollTop=$('events').scrollHeight;
   const list=$('progress-steps');if(!list)return;
   const steps=[];
@@ -197,11 +230,11 @@ function renderEvents(events){
   list.replaceChildren(...steps.slice(-7).map(s=>{const li=element('li',STEP[s.tool]||s.tool,s.state);if(s.detail)li.append(' ',element('small',s.detail));return li;}));
   const last=steps.at(-1);$('progress-step').textContent=!last?'Starting the agent…':last.state==='running'?`${STEP[last.tool]||last.tool}…`:last.state==='error'?'Adjusting and retrying…':'Thinking…';
 }
-async function watchJob(job_id,onEvent=()=>{}){
+async function watchJob(job_id,onEvent=()=>{},render=renderEvents){
   let seen=0;
   for(;;){
-    const job=await api('/api/jobs/'+job_id);renderEvents(job.events);
-    for(const event of job.events.slice(seen))onEvent(event);seen=job.events.length;
+    const job=await api('/api/jobs/'+job_id);render(job.events);
+    for(const event of job.events.slice(seen))onEvent(event,job_id);seen=job.events.length;
     if(job.status!=='running')return job;
     await new Promise(r=>setTimeout(r,700));
   }
@@ -210,8 +243,9 @@ async function runJob(start,onEvent){
   running=true;controls();message();$('run-state').textContent='Running';$('events').replaceChildren(element('li','Submitting request…'));
   try{
     const {job_id}=await start();const job=await watchJob(job_id,onEvent);
-    $('run-state').textContent=job.status==='complete'?'Saved':'Failed';
+    $('run-state').textContent={complete:'Saved',needs_input:'Needs a new song'}[job.status]||'Failed';
     if(job.status==='complete'){await openArtifact(job.artifact);await library();}
+    else if(job.status==='needs_input'){youtube.clear();useSource(local);$('cover').hidden=false;setNow('Nothing playing','Try another song');notice('Let’s try a different song',job.error);showTab('song');$('title').focus();$('title').select();}
     else{notice('The agent couldn’t finish',job.error||'Unknown error.');showTab('activity');}
   }catch(e){$('run-state').textContent='Not completed';notice('Something went wrong',e.message);}
   finally{running=false;controls();}
@@ -220,7 +254,11 @@ $('song-form').onsubmit=async e=>{
   e.preventDefault();if(running||choosing||searching)return;
   const title=$('title').value.trim(),artist=$('artist').value.trim(),target=$('language').value;
   artifact=null;progressView(title,artist,target);
-  await runJob(()=>api('/api/discover',{title,artist,target}),event=>{if(event.kind==='selection'&&event.music)playVideo(event.music);});
+  await runJob(()=>api('/api/discover',{title,artist,target}),(event,jobId)=>{
+    if(event.kind==='probe'&&event.videos)probing=probeMany(event.videos,jobId);
+    if(event.kind!=='selection'||!event.music)return;
+    if(event.verify)probeVideo(event.music,jobId);else playVideo(event.music);
+  });
 };
 
 /* ---------- Own audio file ---------- */
@@ -276,6 +314,49 @@ document.addEventListener('keydown',e=>{
   if(e.code!=='Space'||e.metaKey||e.ctrlKey||e.altKey||e.target.closest('input,select,textarea,button,summary,[contenteditable]'))return;
   if(!source.track)return;e.preventDefault();source.toggle().catch(err=>message(err.message));
 });
+
+/* ---------- Explain this line ---------- */
+let explainRun=0;
+const WIKI=/^https:\/\/[a-z]{2,3}\.wikipedia\.org\/wiki\//;
+function closeExplain(){explainRun++;$('explain').hidden=true;for(const r of rowsById.values())r.classList.remove('explaining');}
+function renderExplanation(data){
+  const body=$('explain-body');body.replaceChildren();
+  for(const block of data.explanation.split(/\n\s*\n/)){
+    const rows=block.split('\n').map(r=>r.trim()).filter(Boolean);
+    if(rows.length&&rows.every(r=>/^[-•]\s+/.test(r))){const ul=element('ul');for(const r of rows)ul.append(element('li',r.replace(/^[-•]\s+/,'')));body.append(ul);}
+    else if(rows.length){const p=element('p',rows.join(' '));p.dir='auto';body.append(p);}
+  }
+  body.lang=languages[data.language]||'';
+  const sources=$('explain-sources');sources.replaceChildren();
+  for(const s of data.sources||[]){if(!WIKI.test(s.url))continue;const a=element('a','Wikipedia · '+s.title);a.href=s.url;a.target='_blank';a.rel='noopener noreferrer';sources.append(a);}
+  const badge=$('explain-badge');badge.hidden=false;badge.textContent=data.used_wikipedia?(data.sources?.length?'Checked Wikipedia':'Searched Wikipedia'):'From the model’s own knowledge';
+  $('explain-lookup').hidden=!!data.used_wikipedia;
+}
+function renderExplainTrace(events){
+  const steps=events.filter(e=>e.kind==='tool_result').map(e=>e.message);
+  const box=element('div');const t=element('div',null,'thinking');t.append(element('div',null,'spinner'),element('span',steps.length?'Putting it together…':'Thinking about this line…'));box.append(t);
+  if(steps.length){const ul=element('ul',null,'trace');for(const s of steps)ul.append(element('li',s));box.append(ul);}
+  $('explain-body').replaceChildren(box);
+}
+async function openExplain(line,lookup=false){
+  if(!artifact)return;
+  const run=++explainRun;
+  for(const [id,r] of rowsById)r.classList.toggle('explaining',id===line.id);
+  $('explain').hidden=false;$('explain').dataset.line=line.id;
+  $('explain-line').querySelector('.orig').textContent=line.original;
+  const t=$('explain-line').querySelector('.trans');t.textContent=line.translation;t.lang=languages[artifact.target]||'';
+  $('explain-sources').replaceChildren();$('explain-badge').hidden=true;$('explain-lookup').hidden=true;
+  renderExplainTrace([]);
+  try{
+    const res=await api('/api/explain',{artifact_id:artifact.id,line_id:line.id,lookup});
+    let data=res.explanation;
+    if(!data){const job=await watchJob(res.job_id,()=>{},events=>{if(run===explainRun)renderExplainTrace(events);});if(job.status!=='complete')throw Error(job.error||'The explanation failed.');data=job.artifact;}
+    if(run===explainRun)renderExplanation(data);
+  }catch(e){if(run===explainRun)$('explain-body').replaceChildren(element('p',e.message));}
+}
+$('explain-close').onclick=closeExplain;
+$('explain-lookup').onclick=()=>{const id=$('explain').dataset.line;const line=artifact?.lines.find(l=>l.id===id);if(line)openExplain(line,true);};
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('explain').hidden)closeExplain();});
 
 /* ---------- Library and startup ---------- */
 async function library(){

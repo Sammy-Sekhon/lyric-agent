@@ -1,4 +1,5 @@
 """Network adapters. Tool schema and storage do not depend on a model vendor."""
+import html
 import json
 import os
 import re
@@ -84,7 +85,7 @@ class AzureModel:
     def configured(self):
         return bool(self.endpoint and self.key and self.name)
 
-    def complete(self, messages, tools):
+    def complete(self, messages, tools, tool_choice='auto'):
         if not self.configured:
             raise ProviderError('Configure AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY, and AZURE_OPENAI_DEPLOYMENT in .env.')
         parsed = urllib.parse.urlparse(self.endpoint)
@@ -93,9 +94,9 @@ class AzureModel:
         base = self.endpoint if self.endpoint.endswith('/openai/v1') else self.endpoint + '/openai/v1'
         data = request_json(base + '/chat/completions', timeout=60,
                             headers={'Authorization': 'Bearer ' + self.key},
-                            payload={'model': self.name, 'messages': messages, 'tools': tools,
-                                     'tool_choice': 'auto', 'parallel_tool_calls': False,
-                                     'reasoning_effort': 'none', 'max_completion_tokens': 6000})
+                            payload={'model': self.name, 'messages': messages,
+                                     'reasoning_effort': 'none', 'max_completion_tokens': 6000}
+                            | ({'tools': tools, 'tool_choice': tool_choice, 'parallel_tool_calls': False} if tools else {}))
         try:
             return data['choices'][0]['message'], data.get('usage', {})
         except (KeyError, IndexError, TypeError):
@@ -157,3 +158,44 @@ class YouTube:
                             # Auto-generated "Artist - Topic" uploads carry the album master audio.
                             'topic_channel': channel.endswith(' - Topic')})
         return results
+
+
+class Wikipedia:
+    """MediaWiki Action API (no key). Only plain-text extracts are returned to the model."""
+    LANGUAGE = re.compile(r'[a-z]{2,3}')
+    TAGS = re.compile(r'<[^>]+>')
+
+    def __init__(self):
+        self.user_agent = os.getenv('WIKIPEDIA_USER_AGENT') or 'LyricAgent/0.1 (local academic research prototype)'
+
+    def _api(self, language, params):
+        if not isinstance(language, str) or not self.LANGUAGE.fullmatch(language):
+            raise ValueError('Use a Wikipedia language code such as en, es or pa.')
+        query = urllib.parse.urlencode(params | {'format': 'json', 'formatversion': 2})
+        return request_json(f'https://{language}.wikipedia.org/w/api.php?{query}',
+                            headers={'User-Agent': self.user_agent}, timeout=20)
+
+    @staticmethod
+    def url(title, language):
+        return f'https://{language}.wikipedia.org/wiki/' + urllib.parse.quote(title.replace(' ', '_'))
+
+    def search(self, query, language='en', limit=5):
+        if not isinstance(query, str) or not query.strip() or len(query) > 200:
+            raise ValueError('A search query under 200 characters is required.')
+        data = self._api(language, {'action': 'query', 'list': 'search', 'srsearch': query.strip(),
+                                    'srlimit': limit, 'srprop': 'snippet'})
+        rows = (data.get('query') or {}).get('search') or []
+        return [{'title': str(r.get('title'))[:200],
+                 'snippet': html.unescape(self.TAGS.sub('', str(r.get('snippet') or '')))[:300],
+                 'url': self.url(str(r.get('title')), language)} for r in rows if isinstance(r, dict) and r.get('title')]
+
+    def page(self, title, language='en', limit=6000):
+        data = self._api(language, {'action': 'query', 'prop': 'extracts', 'explaintext': 1,
+                                    'redirects': 1, 'titles': title})
+        pages = (data.get('query') or {}).get('pages') or []
+        page = pages[0] if pages and isinstance(pages[0], dict) else {}
+        if page.get('missing') or not page.get('extract'):
+            raise ValueError('That Wikipedia article has no readable text.')
+        text = re.sub(r'\n{3,}', '\n\n', page['extract']).strip()
+        return {'title': page.get('title', title), 'url': self.url(page.get('title', title), language),
+                'text': text[:limit], 'truncated': len(text) > limit}

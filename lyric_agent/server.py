@@ -8,8 +8,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from .core import Store
-from .providers import AzureModel, LrcLib, ProviderError, YouTube
-from .agent import Agent
+from .providers import AzureModel, LrcLib, ProviderError, Wikipedia, YouTube
+from .explain import Explainer, cache_key as explanation_key
+from .agent import Agent, NeedsUserInput, PlaybackGate
 from .matching import match_record
 from .local_audio import LocalLyrics, validate_track
 from .languages import LANGUAGES
@@ -29,14 +30,18 @@ def load_env():
 
 
 load_env()
-STORE = Store(ROOT / 'data' / 'lyrics.sqlite3')
+# LYRIC_AGENT_DB lets tests run a second server against a scratch database.
+STORE = Store(os.getenv('LYRIC_AGENT_DB') or ROOT / 'data' / 'lyrics.sqlite3')
 LYRICS = LrcLib()
 MODEL = AzureModel()
 VIDEOS = YouTube()
+WIKI = Wikipedia()
 UPLOADS = UploadCache()
 LISTENER = Listener(Transcriber(ROOT / 'data' / 'transcripts'), UPLOADS, YouTubeAudio())
 JOBS = {}
+GATES = {}  # job id -> PlaybackGate (kept out of JOBS, which is serialized to the browser)
 LOCK = threading.Lock()
+VERIFY_SECONDS = 30
 POOL = ThreadPoolExecutor(max_workers=2)
 
 
@@ -51,6 +56,9 @@ def start_job(task):
                     break
         job_id = uuid.uuid4().hex
         JOBS[job_id] = {'id': job_id, 'status': 'running', 'events': [], 'artifact': None}
+        GATES[job_id] = gate = PlaybackGate()
+        for old in [k for k in GATES if k not in JOBS]:
+            del GATES[old]
 
     def emit(event):
         with LOCK:
@@ -58,9 +66,12 @@ def start_job(task):
 
     def work():
         try:
-            artifact = task(emit)
+            artifact = task(emit, gate)
             with LOCK:
                 JOBS[job_id].update(status='complete', artifact=artifact)
+        except NeedsUserInput as exc:
+            with LOCK:
+                JOBS[job_id].update(status='needs_input', error=str(exc))
         except (ProviderError, ValueError) as exc:
             with LOCK:
                 JOBS[job_id].update(status='failed', error=str(exc))
@@ -142,6 +153,31 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(size))
             if not isinstance(body, dict):
                 raise ValueError('JSON object required.')
+            if self.path.startswith('/api/jobs/') and self.path.endswith('/playback'):
+                job_id = self.path.split('/')[3]
+                video_id, playable, code = body.get('video_id'), body.get('playable'), body.get('code')
+                if not isinstance(video_id, str) or (playable is not None and type(playable) is not bool) or (code is not None and type(code) is not int):
+                    raise ValueError('Report video_id, playable, and an optional integer code.')
+                with LOCK:
+                    gate = GATES.get(job_id) if JOBS.get(job_id, {}).get('status') == 'running' else None
+                if gate is None:
+                    return self.respond(404, {'error': 'No running job to report to.'})
+                gate.report(video_id, playable, code)
+                return self.respond(200, {'recorded': True})
+            if self.path == '/api/explain':
+                if not MODEL.configured:
+                    return self.respond(503, {'error': 'Azure is not configured.'})
+                artifact_id, line_id, lookup = body.get('artifact_id'), body.get('line_id'), body.get('lookup', False)
+                if not isinstance(artifact_id, str) or not isinstance(line_id, str) or type(lookup) is not bool:
+                    raise ValueError('Choose a saved translation line to explain.')
+                artifact = STORE.get(artifact_id)
+                if artifact is None or not any(l['id'] == line_id for l in artifact['lines']):
+                    return self.respond(404, {'error': 'That line is not part of a saved translation.'})
+                cached = STORE.get_explanation(explanation_key(artifact, line_id, MODEL.name))
+                if cached and not (lookup and not cached['used_wikipedia']):
+                    return self.respond(200, {'explanation': cached})
+                task = lambda emit, gate: Explainer(MODEL, WIKI, STORE, emit).run(artifact, line_id, lookup)
+                return self.respond(202, {'job_id': start_job(task)})
             if self.path == '/api/lyrics':
                 track = validate_track(body.get('track'))
                 candidates = LYRICS.search(track['title'], track['artist'])
@@ -163,7 +199,7 @@ class Handler(BaseHTTPRequestHandler):
                 allow_mismatch = body.get('allow_mismatch', False)
                 if type(allow_mismatch) is not bool:
                     raise ValueError('Invalid mismatch confirmation.')
-                task = lambda emit: Agent(MODEL, LocalLyrics(LYRICS, track, allow_mismatch), STORE, emit,
+                task = lambda emit, gate: Agent(MODEL, LocalLyrics(LYRICS, track, allow_mismatch), STORE, emit,
                                          listener=LISTENER).run(record_id, target)
                 return self.respond(202, {'job_id': start_job(task)})
             if self.path == '/api/discover':
@@ -179,7 +215,8 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(text, str) or not text.strip() or len(text) > 200:
                         raise ValueError('Enter a song title and artist, each under 200 characters.')
                 title, artist = title.strip(), artist.strip()
-                task = lambda emit: Agent(MODEL, LYRICS, STORE, emit, VIDEOS, LISTENER).discover(title, artist, target)
+                task = lambda emit, gate: Agent(MODEL, LYRICS, STORE, emit, VIDEOS, LISTENER,
+                                                verify=lambda ids: gate.wait_many(ids, min(VERIFY_SECONDS, 6 + 2.5 * len(ids)))).discover(title, artist, target)
                 return self.respond(202, {'job_id': start_job(task)})
             self.respond(404, {'error': 'Not found.'})
         except (ValueError, json.JSONDecodeError) as exc:
