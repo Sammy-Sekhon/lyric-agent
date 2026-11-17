@@ -1,21 +1,120 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Lyric Agent · Translation workspace</title><link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script></head>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Lyric Agent</title>
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
 <body>
-<header><a class="brand" href="/">lyric<span> / </span>agent</a><span class="prototype">RESEARCH PROTOTYPE · 0.3</span><span id="connection">Checking Azure…</span></header>
-<main>
-<section class="intro"><p class="eyebrow">MUSIC, IN CONTEXT</p><h1>Keep the meaning.<br>Follow the music.</h1><p class="lede">Bring a song. Explore its meaning in another language, with translations that follow the music.</p></section>
-<div class="workspace"><aside>
-<section class="search-panel"><div class="section-heading"><span class="number">01</span><h2>Bring your music</h2></div>
-<label for="audio-file">Choose an audio file</label><input id="audio-file" type="file" accept="audio/*,.mp3,.m4a,.wav,.ogg,.flac,.aac"><p id="file-state" class="hint">MP3, M4A, WAV, or another browser-supported format. Up to 200 MB / 2 hours.</p><p class="hint">Your audio stays on this device. No music subscription or developer account needed.</p>
-<form id="search-form"><label for="title">Song title</label><input id="title" required maxlength="200" placeholder="Song title" autocomplete="off"><label for="artist">Artist</label><input id="artist" required maxlength="200" placeholder="Artist name" autocomplete="off"><button type="submit" id="search-button" disabled>Find matching lyrics <span>↗</span></button></form>
-<p class="hint">Search by song title and artist. Results show recording differences; alternate versions can be translated without synchronized highlighting.</p><div id="results" aria-live="polite"></div>
-<div class="divider"></div><label for="language">Translate into</label><select id="language" disabled><option>Loading languages…</option></select><p class="hint">Punjabi is available in Gurmukhi and Shahmukhi. Source language is detected from the lyrics; translation quality varies by language.</p><button id="prepare" disabled>Prepare with agent</button><p id="selection" class="hint">Choose an audio file to begin.</p>
-</section><section><h3>Saved translations</h3><div id="library"><p class="hint">No translations yet.</p></div></section></aside>
-<div class="reading-column"><section class="reader"><div class="section-heading"><span class="number">02</span><h2>Bilingual reading</h2><span id="timing-status" class="tag">Waiting for lyrics</span></div>
-<div id="track-heading"><h3>Your next song, understood.</h3><p>Choose your audio, find its lyrics, and select a translation language.</p></div>
-<div id="lyric-lines" aria-live="polite"><div class="empty"><span class="quote">“</span><p>Meaning lives between the lines.</p><small>Translations follow the actual position of your audio.</small></div></div>
-<audio id="audio" preload="metadata"></audio><p id="now-playing" class="hint">No audio selected</p><div class="transport"><div><strong>Your audio</strong><span id="playback-note" class="hint">Playback stays on this device</span></div><button id="play" class="round" disabled aria-label="Play audio">▶</button><input id="position" aria-label="Playback position" type="range" min="0" max="1" step="0.05" value="0" disabled><output id="clock">0:00 / 0:00</output></div>
-<p id="provenance" class="hint provenance">Only song metadata and a file fingerprint reach the local server. Lyrics and translations are saved locally.</p></section>
-<section class="activity"><div class="section-heading"><span class="number">03</span><h2>Agent activity</h2><span id="run-state" class="tag">Idle</span></div><p class="hint">The agent retrieves lyrics, checks timing and line coverage, translates in context, and saves the validated result. Structural checks do not assess translation accuracy.</p><ol id="events"><li>Ready for a translation request.</li></ol></section></div></div>
-<p id="message" role="status" aria-live="polite"></p><footer><span>ECE 553 · Context-aware lyric translation</span><span>Your audio / LRCLIB lyrics / Azure inference</span></footer>
-</main></body></html>
+<div class="aura" aria-hidden="true"><span></span><span></span><span></span></div>
+
+<header class="topbar">
+  <a class="brand" href="/">lyric<span>/</span>agent</a>
+  <div class="status" id="connection" aria-live="polite">
+    <span class="chip" id="azure-chip"><i></i>Azure</span>
+    <span class="chip" id="youtube-chip"><i></i>YouTube</span>
+  </div>
+</header>
+
+<div class="app">
+  <aside class="rail">
+    <section class="card now" aria-label="Now playing">
+      <div id="video" class="video" hidden></div>
+      <div id="cover" class="cover"><span id="cover-initials">♪</span></div>
+      <div class="now-meta">
+        <strong id="now-title">Nothing playing</strong>
+        <span id="now-playing">Name a song to begin</span>
+      </div>
+    </section>
+
+    <nav class="tabs" role="tablist" aria-label="Panels">
+      <button role="tab" id="tab-song" aria-controls="panel-song" aria-selected="true" data-tab="song">Song</button>
+      <button role="tab" id="tab-library" aria-controls="panel-library" aria-selected="false" data-tab="library">Library</button>
+      <button role="tab" id="tab-activity" aria-controls="panel-activity" aria-selected="false" data-tab="activity">Agent<b class="live-dot" aria-hidden="true"></b></button>
+    </nav>
+
+    <section class="card panel" id="panel-song" role="tabpanel" aria-labelledby="tab-song">
+      <form id="song-form" autocomplete="off">
+        <label for="title">Song</label>
+        <input id="title" required maxlength="200" placeholder="Song title">
+        <label for="artist">Artist</label>
+        <input id="artist" required maxlength="200" placeholder="Artist">
+        <label for="language">Translate into</label>
+        <select id="language" disabled><option>Loading…</option></select>
+        <button type="submit" id="discover" class="primary" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.9 5.6L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.4z"/></svg>
+          Find, play &amp; translate
+        </button>
+      </form>
+      <p id="discover-note" class="hint">The agent finds the lyrics and a recording whose length matches them, then translates the whole song. Nothing is downloaded.</p>
+
+      <details id="local-mode">
+        <summary>Use your own audio file</summary>
+        <input id="audio-file" type="file" accept="audio/*,.mp3,.m4a,.wav,.ogg,.flac,.aac" aria-label="Audio file">
+        <p id="file-state" class="hint">MP3, M4A, WAV and more, up to 200 MB. The file stays on this device.</p>
+        <button type="button" id="search-button" class="ghost" disabled>Find matching lyrics</button>
+        <div id="results" aria-live="polite"></div>
+        <button type="button" id="prepare" class="primary" disabled>Translate with the agent</button>
+        <p id="selection" class="hint">Choose an audio file to begin.</p>
+      </details>
+    </section>
+
+    <section class="card panel" id="panel-library" role="tabpanel" aria-labelledby="tab-library" hidden>
+      <div id="library"><p class="hint">No translations yet.</p></div>
+    </section>
+
+    <section class="card panel" id="panel-activity" role="tabpanel" aria-labelledby="tab-activity" hidden>
+      <div class="panel-head"><span>Agent trace</span><span id="run-state" class="pill">Idle</span></div>
+      <ol id="events"><li>Ready when you are.</li></ol>
+      <p class="hint">Checks cover structure and line coverage, not translation accuracy.</p>
+    </section>
+
+    <p id="provenance" class="provenance">Lyrics from LRCLIB · translations saved locally · audio never downloaded.</p>
+  </aside>
+
+  <main class="stage">
+    <div class="stage-head">
+      <div class="titles">
+        <p class="kicker" id="kicker">Lyric Agent</p>
+        <h1 id="song-title">Every line, understood.</h1>
+        <p id="song-artist">Translations that move with the music.</p>
+      </div>
+      <div class="stage-tools">
+        <span id="timing-status" class="pill" hidden></span>
+        <div class="segmented" id="view-toggle" role="group" aria-label="Lyric display">
+          <button type="button" data-view="both" aria-pressed="true">Both</button>
+          <button type="button" data-view="original" aria-pressed="false">Original</button>
+          <button type="button" data-view="translation" aria-pressed="false">Translation</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="lyric-lines" class="lyrics" data-view="both" tabindex="-1" aria-label="Lyrics"></div>
+    <button type="button" id="resync" class="resync" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12l7 7 7-7"/></svg>Back to the current line
+    </button>
+
+    <footer class="transport">
+      <button type="button" id="play" class="play" disabled aria-label="Play">
+        <svg class="i-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>
+        <svg class="i-pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z"/></svg>
+      </button>
+      <div class="scrub">
+        <div class="transport-meta"><strong id="source-label">Player</strong><span id="playback-note">Choose a song to begin</span></div>
+        <div class="bar-row">
+          <output id="elapsed">0:00</output>
+          <input id="position" type="range" min="0" max="1" step="0.05" value="0" disabled aria-label="Playback position">
+          <output id="remaining">0:00</output>
+        </div>
+      </div>
+    </footer>
+  </main>
+</div>
+
+<audio id="audio" preload="metadata"></audio>
+<p id="message" role="status" aria-live="polite"></p>
+</body>
+</html>

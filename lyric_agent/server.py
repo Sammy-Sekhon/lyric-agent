@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from .core import Store
-from .providers import AzureModel, LrcLib, ProviderError
+from .providers import AzureModel, LrcLib, ProviderError, YouTube
 from .agent import Agent
 from .matching import match_record
 from .local_audio import LocalLyrics, validate_track
@@ -31,12 +31,13 @@ load_env()
 STORE = Store(ROOT / 'data' / 'lyrics.sqlite3')
 LYRICS = LrcLib()
 MODEL = AzureModel()
+VIDEOS = YouTube()
 JOBS = {}
 LOCK = threading.Lock()
 POOL = ThreadPoolExecutor(max_workers=2)
 
 
-def start_job(record_id, target, track, allow_mismatch=False):
+def start_job(task):
     with LOCK:
         if sum(j['status'] == 'running' for j in JOBS.values()) >= 2:
             raise ValueError('Two preparations are already running. Please wait.')
@@ -54,7 +55,7 @@ def start_job(record_id, target, track, allow_mismatch=False):
 
     def work():
         try:
-            artifact = Agent(MODEL, LocalLyrics(LYRICS, track, allow_mismatch), STORE, emit).run(record_id, target)
+            artifact = task(emit)
             with LOCK:
                 JOBS[job_id].update(status='complete', artifact=artifact)
         except (ProviderError, ValueError) as exc:
@@ -71,6 +72,11 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass  # No user queries, lyric text, or credentials in access logs.
 
+    STATIC = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'),
+              '/music-player.mjs': ('music-player.mjs', 'text/javascript'),
+              '/youtube-player.mjs': ('youtube-player.mjs', 'text/javascript'),
+              '/style.css': ('style.css', 'text/css')}
+
     def respond(self, status, body, mime='application/json'):
         raw = json.dumps(body, ensure_ascii=False).encode() if mime == 'application/json' else body
         self.send_response(status)
@@ -78,7 +84,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(raw)))
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; media-src 'self' blob:; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'")
+        # YouTube's official IFrame Player API is the only third-party script/frame.
+        self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self' https://www.youtube.com; style-src 'self'; connect-src 'self'; media-src 'self' blob:; img-src 'self' data:; frame-src https://www.youtube-nocookie.com https://www.youtube.com; object-src 'none'; frame-ancestors 'none'; base-uri 'self'")
+        # Embedded players require the page origin as referrer (YouTube error 153 otherwise).
+        self.send_header('Referrer-Policy', 'strict-origin-when-cross-origin')
         self.end_headers()
         self.wfile.write(raw)
 
@@ -94,13 +103,13 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         route = parsed.path
         try:
-            if route in ('/', '/app.js', '/music-player.mjs', '/style.css'):
-                filename = {'/': 'index.html', '/app.js': 'app.js', '/music-player.mjs': 'music-player.mjs', '/style.css': 'style.css'}[route]
-                mime = {'/': 'text/html', '/app.js': 'text/javascript', '/music-player.mjs': 'text/javascript', '/style.css': 'text/css'}[route]
+            if route in self.STATIC:
+                filename, mime = self.STATIC[route]
                 return self.respond(200, (ROOT / 'static' / filename).read_bytes(), mime)
             if route == '/api/status':
                 return self.respond(200, {'azure_configured': MODEL.configured, 'model': MODEL.name or 'GPT-6 Luna deployment not configured',
-                                          'playback': 'local_audio', 'languages': LANGUAGES, 'lyrics_provider': 'LRCLIB'})
+                                          'youtube_configured': VIDEOS.configured, 'playback': ['youtube', 'local_audio'],
+                                          'languages': LANGUAGES, 'lyrics_provider': 'LRCLIB'})
             if route == '/api/library':
                 return self.respond(200, {'artifacts': STORE.list()})
             if route.startswith('/api/library/'):
@@ -143,7 +152,23 @@ class Handler(BaseHTTPRequestHandler):
                 allow_mismatch = body.get('allow_mismatch', False)
                 if type(allow_mismatch) is not bool:
                     raise ValueError('Invalid mismatch confirmation.')
-                return self.respond(202, {'job_id': start_job(record_id, target, track, allow_mismatch)})
+                task = lambda emit: Agent(MODEL, LocalLyrics(LYRICS, track, allow_mismatch), STORE, emit).run(record_id, target)
+                return self.respond(202, {'job_id': start_job(task)})
+            if self.path == '/api/discover':
+                if not MODEL.configured:
+                    return self.respond(503, {'error': 'Azure is not configured. Add endpoint, deployment name, and key to .env, then restart.'})
+                if not VIDEOS.configured:
+                    return self.respond(503, {'error': 'YouTube search is not configured. Add YOUTUBE_API_KEY to .env, then restart.'})
+                target = body.get('target')
+                if not isinstance(target, str) or target not in LANGUAGES:
+                    raise ValueError('Choose a supported target language.')
+                title, artist = body.get('title'), body.get('artist')
+                for text in (title, artist):
+                    if not isinstance(text, str) or not text.strip() or len(text) > 200:
+                        raise ValueError('Enter a song title and artist, each under 200 characters.')
+                title, artist = title.strip(), artist.strip()
+                task = lambda emit: Agent(MODEL, LYRICS, STORE, emit, VIDEOS).discover(title, artist, target)
+                return self.respond(202, {'job_id': start_job(task)})
             self.respond(404, {'error': 'Not found.'})
         except (ValueError, json.JSONDecodeError) as exc:
             self.respond(400, {'error': str(exc)})
@@ -155,7 +180,7 @@ def main():
     port = int(os.getenv('PORT', '8765'))
     server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
     print(f'Lyric Agent: http://127.0.0.1:{port}', flush=True)
-    print(f'Azure configured: {MODEL.configured}. Playback: local audio files.', flush=True)
+    print(f'Azure configured: {MODEL.configured}. YouTube search configured: {VIDEOS.configured}.', flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

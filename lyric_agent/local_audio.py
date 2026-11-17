@@ -2,7 +2,7 @@
 import math
 import re
 from .matching import match_record
-from .core import parse_lyrics
+from .core import strip_timing
 
 
 def validate_track(value):
@@ -38,10 +38,7 @@ class LocalLyrics:
         if not match['compatible']:
             # User explicitly chose an alternate metadata match for reading only.
             # Strip all timing, including when the provider has only synced lyrics.
-            if not record.get('plainLyrics'):
-                lines, _ = parse_lyrics(record)
-                record['plainLyrics'] = '\n'.join(line['original'] for line in lines)
-            record['syncedLyrics'] = None
+            strip_timing(record)
         # Use the real audio length for the final lyric segment.
         record['duration'] = self.track['duration']
         record['music'] = self.track

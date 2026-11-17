@@ -100,3 +100,60 @@ class AzureModel:
             return data['choices'][0]['message'], data.get('usage', {})
         except (KeyError, IndexError, TypeError):
             raise ProviderError('Azure returned no usable assistant message.') from None
+
+
+VIDEO_ID = re.compile(r'[A-Za-z0-9_-]{11}')
+ISO_DURATION = re.compile(r'P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?')
+
+
+def iso_seconds(value):
+    match = ISO_DURATION.fullmatch(value or '')
+    if not match or not any(match.groups()):
+        return 0
+    days, hours, minutes, seconds = (int(x or 0) for x in match.groups())
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+
+class YouTube:
+    """YouTube Data API v3 search. Playback happens in YouTube's embedded player;
+    this app never downloads or stores video or audio streams."""
+    BASE = 'https://www.googleapis.com/youtube/v3/'
+
+    def __init__(self):
+        self.key = os.getenv('YOUTUBE_API_KEY', '')
+
+    @property
+    def configured(self):
+        return bool(self.key)
+
+    def search(self, query, limit=8):
+        if not self.configured:
+            raise ProviderError('Configure YOUTUBE_API_KEY in .env to let the agent find songs.')
+        if not isinstance(query, str) or not query.strip() or len(query) > 200:
+            raise ValueError('A search query under 200 characters is required.')
+        found = request_json(self.BASE + 'search?' + urllib.parse.urlencode({
+            'part': 'snippet', 'type': 'video', 'videoEmbeddable': 'true', 'maxResults': limit,
+            'q': query.strip(), 'key': self.key}))
+        ids = [item.get('id', {}).get('videoId') for item in (found.get('items') or []) if isinstance(item, dict)]
+        ids = [x for x in ids if isinstance(x, str) and VIDEO_ID.fullmatch(x)]
+        if not ids:
+            return []
+        # search.list has no durations; videos.list (1 quota unit) supplies them.
+        details = request_json(self.BASE + 'videos?' + urllib.parse.urlencode({
+            'part': 'snippet,contentDetails,status', 'id': ','.join(ids), 'key': self.key}))
+        by_id = {row.get('id'): row for row in (details.get('items') or []) if isinstance(row, dict)}
+        results = []
+        for video_id in ids:  # Keep YouTube's relevance order.
+            row = by_id.get(video_id)
+            if not row:
+                continue
+            snippet, status = row.get('snippet') or {}, row.get('status') or {}
+            duration = iso_seconds((row.get('contentDetails') or {}).get('duration'))
+            if not status.get('embeddable', False) or not 0 < duration <= 7200 or snippet.get('liveBroadcastContent', 'none') != 'none':
+                continue
+            channel = str(snippet.get('channelTitle') or '')[:200]
+            results.append({'video_id': video_id, 'title': str(snippet.get('title') or '')[:200],
+                            'channel': channel, 'duration': duration,
+                            # Auto-generated "Artist - Topic" uploads carry the album master audio.
+                            'topic_channel': channel.endswith(' - Topic')})
+        return results

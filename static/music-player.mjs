@@ -1,6 +1,11 @@
-// HTMLAudioElement is the only playback clock. Audio remains in this browser.
-export function activeLineId(lines, seconds, artifactMusic, currentId) {
-  if (artifactMusic?.provider !== 'local_audio' || artifactMusic.id !== currentId || !Number.isFinite(seconds)) return null;
+// The active player's own clock (HTMLAudioElement or YouTube embed) drives highlighting.
+// Local audio remains in this browser; YouTube audio is never downloaded.
+const PLAYBACK=new Set(['local_audio','youtube']);
+export function activeLineId(lines, seconds, artifactMusic, currentId, currentProvider='local_audio') {
+  if (!PLAYBACK.has(artifactMusic?.provider) || artifactMusic.provider !== currentProvider || !Number.isFinite(seconds)) return null;
+  // YouTube alternates were checked server-side against the same timing tolerance.
+  const linked = artifactMusic.id === currentId || (currentProvider === 'youtube' && (artifactMusic.alternates || []).some(a => a.id === currentId));
+  if (!linked) return null;
   return lines.find(line => line.start != null && seconds >= line.start && seconds < line.end)?.id ?? null;
 }
 
@@ -12,7 +17,7 @@ export class LocalPlayer {
     for(const event of ['timeupdate','durationchange','play','pause','ended','seeked'])audio.addEventListener(event,this.changed);
     audio.addEventListener('error',()=>onError('This audio could not be decoded. Try an MP3, M4A, or WAV supported by your browser.'));
   }
-  snapshot(){return {currentId:this.track?.id||null,seconds:Number.isFinite(this.audio.currentTime)?this.audio.currentTime:0,duration:Number.isFinite(this.audio.duration)?this.audio.duration:0,playing:!this.audio.paused&&!this.audio.ended,loading:this.loading};}
+  snapshot(){return {currentId:this.track?.id||null,provider:'local_audio',seconds:Number.isFinite(this.audio.currentTime)?this.audio.currentTime:0,duration:Number.isFinite(this.audio.duration)?this.audio.duration:0,playing:!this.audio.paused&&!this.audio.ended,loading:this.loading};}
   async select(file){
     if(this.loading)throw Error('Wait for the audio to finish loading.');
     if(!file||!file.size)throw Error('Choose a nonempty audio file.');

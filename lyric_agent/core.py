@@ -52,6 +52,15 @@ def parse_lyrics(record):
     return lines, 'untimed'
 
 
+def strip_timing(record):
+    """Make a record reading-only: keep its text, drop every timestamp."""
+    if not record.get('plainLyrics'):
+        lines, _ = parse_lyrics(record)
+        record['plainLyrics'] = '\n'.join(line['original'] for line in lines)
+    record['syncedLyrics'] = None
+    return record
+
+
 def validate_translation(lines, translations):
     errors = []
     if not isinstance(translations, list):
@@ -119,6 +128,7 @@ class Store:
         with self.connect() as db:
             rows = db.execute('SELECT payload FROM artifacts ORDER BY created DESC LIMIT 50').fetchall()
         return [{k: a[k] for k in ('id', 'title', 'artist', 'target', 'model', 'timing')}
+                | {'playback': (a.get('music') or {}).get('provider')}
                 for a in (json.loads(row[0]) for row in rows)]
 
 
