@@ -106,10 +106,18 @@ class Store:
         if music:
             key += ':' + music['provider'] + ':' + music.get('storefront', '') + ':' + music['id']
         artifact_id = hashlib.sha256(key.encode()).hexdigest()[:24]
+        timing_source = record.get('timing_source') or ('lrclib' if timing == 'timed' else 'none')
+        notes = {'lrclib': 'Line ends inferred from next LRC timestamp; final line ends at track duration.',
+                 'aligned': f"Line starts aligned to the audio by on-device speech recognition "
+                            f"({record.get('timing_coverage', 0):.0%} of lines matched; the rest interpolated).",
+                 'transcribed': 'Lyrics and timing transcribed from the audio by on-device speech recognition; '
+                                'expect misheard words.',
+                 'none': 'No timestamps available for this recording.'}
         artifact = {'id': artifact_id, 'title': record['trackName'], 'artist': record['artistName'],
                     'album': record.get('albumName', ''), 'duration': record['duration'],
                     'target': target, 'model': model, 'prompt_version': prompt_version, 'music': music,
-                    'timing': timing, 'timing_note': 'Line ends inferred from next LRC timestamp; final line ends at track duration.',
+                    'timing': timing, 'timing_source': timing_source, 'timing_note': notes.get(timing_source, ''),
+                    'transcription': record.get('transcription'),
                     'source': {'provider': record.get('provider', 'lrclib'), 'id': record['id'],
                                'url': record.get('source_url'), 'sha256': source_hash},
                     'lines': [dict(line, translation=translated['translation'].strip())
@@ -128,7 +136,8 @@ class Store:
         with self.connect() as db:
             rows = db.execute('SELECT payload FROM artifacts ORDER BY created DESC LIMIT 50').fetchall()
         return [{k: a[k] for k in ('id', 'title', 'artist', 'target', 'model', 'timing')}
-                | {'playback': (a.get('music') or {}).get('provider')}
+                | {'playback': (a.get('music') or {}).get('provider'),
+                   'timing_source': a.get('timing_source') or ('lrclib' if a['timing'] == 'timed' else 'none')}
                 for a in (json.loads(row[0]) for row in rows)]
 
 

@@ -13,6 +13,7 @@ from .agent import Agent
 from .matching import match_record
 from .local_audio import LocalLyrics, validate_track
 from .languages import LANGUAGES
+from .listen import Listener, Transcriber, UploadCache, YouTubeAudio
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -32,6 +33,8 @@ STORE = Store(ROOT / 'data' / 'lyrics.sqlite3')
 LYRICS = LrcLib()
 MODEL = AzureModel()
 VIDEOS = YouTube()
+UPLOADS = UploadCache()
+LISTENER = Listener(Transcriber(ROOT / 'data' / 'transcripts'), UPLOADS, YouTubeAudio())
 JOBS = {}
 LOCK = threading.Lock()
 POOL = ThreadPoolExecutor(max_workers=2)
@@ -109,6 +112,8 @@ class Handler(BaseHTTPRequestHandler):
             if route == '/api/status':
                 return self.respond(200, {'azure_configured': MODEL.configured, 'model': MODEL.name or 'GPT-6 Luna deployment not configured',
                                           'youtube_configured': VIDEOS.configured, 'playback': ['youtube', 'local_audio'],
+                                          'transcription': {'available': LISTENER.available, 'model': LISTENER.model,
+                                                            'youtube_audio': LISTENER.youtube.enabled},
                                           'languages': LANGUAGES, 'lyrics_provider': 'LRCLIB'})
             if route == '/api/library':
                 return self.respond(200, {'artifacts': STORE.list()})
@@ -128,6 +133,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.allowed() or self.headers.get('X-Lyric-Agent') != '1':
             return self.respond(403, {'error': 'Local application requests only.'})
+        if self.path == '/api/audio':
+            return self.receive_audio()
         try:
             size = int(self.headers.get('Content-Length', '0'))
             if not 0 < size < 10000:
@@ -146,13 +153,18 @@ class Handler(BaseHTTPRequestHandler):
                 if not MODEL.configured:
                     return self.respond(503, {'error': 'Azure is not configured. Add endpoint, deployment name, and key to .env, then restart.'})
                 record_id, target = body.get('record_id'), body.get('target')
-                if type(record_id) is not int or record_id < 1 or not isinstance(target, str) or target not in LANGUAGES:
-                    raise ValueError('Select a valid lyric recording and a supported target language.')
+                if record_id is not None and (type(record_id) is not int or record_id < 1):
+                    raise ValueError('Select a valid lyric recording.')
+                if not isinstance(target, str) or target not in LANGUAGES:
+                    raise ValueError('Select a supported target language.')
                 track = validate_track(body.get('track'))
+                if record_id is None and not (LISTENER.available and UPLOADS.path(track['id'])):
+                    raise ValueError('Transcribing without lyrics needs on-device transcription and the shared audio file.')
                 allow_mismatch = body.get('allow_mismatch', False)
                 if type(allow_mismatch) is not bool:
                     raise ValueError('Invalid mismatch confirmation.')
-                task = lambda emit: Agent(MODEL, LocalLyrics(LYRICS, track, allow_mismatch), STORE, emit).run(record_id, target)
+                task = lambda emit: Agent(MODEL, LocalLyrics(LYRICS, track, allow_mismatch), STORE, emit,
+                                         listener=LISTENER).run(record_id, target)
                 return self.respond(202, {'job_id': start_job(task)})
             if self.path == '/api/discover':
                 if not MODEL.configured:
@@ -167,7 +179,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(text, str) or not text.strip() or len(text) > 200:
                         raise ValueError('Enter a song title and artist, each under 200 characters.')
                 title, artist = title.strip(), artist.strip()
-                task = lambda emit: Agent(MODEL, LYRICS, STORE, emit, VIDEOS).discover(title, artist, target)
+                task = lambda emit: Agent(MODEL, LYRICS, STORE, emit, VIDEOS, LISTENER).discover(title, artist, target)
                 return self.respond(202, {'job_id': start_job(task)})
             self.respond(404, {'error': 'Not found.'})
         except (ValueError, json.JSONDecodeError) as exc:
@@ -176,11 +188,29 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(502, {'error': str(exc)})
 
 
+def _receive_audio(handler):
+    """Raw audio body from the browser, only so the on-device transcriber can listen."""
+    if not LISTENER.available:
+        return handler.respond(503, {'error': 'On-device transcription is not installed.'})
+    try:
+        size = int(handler.headers.get('Content-Length', '0'))
+        UPLOADS.save(handler.rfile, size, handler.headers.get('X-Audio-Sha256', ''))
+        return handler.respond(200, {'stored': True})
+    except ValueError as exc:
+        handler.close_connection = True  # body may be partially unread
+        return handler.respond(400, {'error': str(exc)})
+
+
+Handler.receive_audio = _receive_audio
+
+
 def main():
     port = int(os.getenv('PORT', '8765'))
     server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
     print(f'Lyric Agent: http://127.0.0.1:{port}', flush=True)
     print(f'Azure configured: {MODEL.configured}. YouTube search configured: {VIDEOS.configured}.', flush=True)
+    print(f'On-device transcription: {LISTENER.available} ({LISTENER.model}). '
+          f'YouTube audio for transcription: {LISTENER.youtube.enabled}.', flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

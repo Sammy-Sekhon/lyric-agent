@@ -127,9 +127,9 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(saved, [])
         self.assertRegex(str(error), 'Still unable')
         errors = [e['message'] for e in events if e.get('ok') is False]
-        self.assertIn('match_lyrics_record_id must come from search_lyrics results.', errors)
+        self.assertIn('match_lyrics_record_id must come from search_lyrics results (or be null).', errors)
         self.assertIn('Choose a video returned by search_music_video.', errors)
-        self.assertIn('Choose a lyric record returned by search_lyrics.', errors)
+        self.assertIn('Choose a lyric record returned by search_lyrics (or null if none exists).', errors)
         self.assertIn('Select a recording first.', errors)
 
     def test_search_budget_is_enforced(self):

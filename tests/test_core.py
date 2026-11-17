@@ -78,18 +78,18 @@ class AgentTests(unittest.TestCase):
 
     def test_changed_translation_cannot_bypass_validation(self):
         changed=copy.deepcopy(DEMO_TRANSLATIONS);changed[0]['translation']='Changed'
-        steps=[('fetch_lyrics',{}),('validate_lyrics',{}),('validate_translation',{'translations':DEMO_TRANSLATIONS})]+[('save_translation',{'translations':changed})]*7
+        steps=[('fetch_lyrics',{}),('validate_lyrics',{}),('validate_translation',{'translations':DEMO_TRANSLATIONS})]+[('save_translation',{'translations':changed})]*9
         with tempfile.TemporaryDirectory() as temp:
             store=Store(Path(temp)/'test.sqlite')
-            with self.assertRaisesRegex(ValueError,'10-turn'):
+            with self.assertRaisesRegex(ValueError,'12-turn'):
                 Agent(ScriptedModel(steps),FakeLyrics(),store).run(1,'Spanish')
             self.assertEqual(store.list(),[])
 
     def test_unknown_tools_are_rejected_and_budgeted(self):
         with tempfile.TemporaryDirectory() as temp:
             store=Store(Path(temp)/'test.sqlite');events=[]
-            with self.assertRaisesRegex(ValueError,'10-turn'):
-                Agent(ScriptedModel([('shell',{'command':'anything'})]*10),FakeLyrics(),store,events.append).run(1,'Spanish')
+            with self.assertRaisesRegex(ValueError,'12-turn'):
+                Agent(ScriptedModel([('shell',{'command':'anything'})]*12),FakeLyrics(),store,events.append).run(1,'Spanish')
             self.assertEqual(store.list(),[])
             self.assertTrue(any(e.get('message')=='Unknown tool.' for e in events))
 

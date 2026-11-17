@@ -16,6 +16,7 @@
   <div class="status" id="connection" aria-live="polite">
     <span class="chip" id="azure-chip"><i></i>Azure</span>
     <span class="chip" id="youtube-chip"><i></i>YouTube</span>
+    <span class="chip" id="whisper-chip"><i></i>Whisper</span>
   </div>
 </header>
 
@@ -57,6 +58,7 @@
         <p id="file-state" class="hint">MP3, M4A, WAV and more, up to 200 MB. The file stays on this device.</p>
         <button type="button" id="search-button" class="ghost" disabled>Find matching lyrics</button>
         <div id="results" aria-live="polite"></div>
+        <button type="button" id="transcribe" class="ghost" hidden disabled>No match? Transcribe it from the audio</button>
         <button type="button" id="prepare" class="primary" disabled>Translate with the agent</button>
         <p id="selection" class="hint">Choose an audio file to begin.</p>
       </details>

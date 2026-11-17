@@ -227,3 +227,5 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border:0;border-radiu
   .aura span,.live-dot,.lyric.waiting::before,.spinner{animation:none}
   .lyric{transition:none}
 }
+#timing-status[data-source=aligned],#timing-status[data-source=transcribed]{color:var(--accent);border-color:hsl(var(--h1) 90% 72% / .35)}
+#transcribe{margin-top:10px}

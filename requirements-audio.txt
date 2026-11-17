@@ -1,0 +1,8 @@
+# Optional: on-device listening (lyric timing/transcription) and YouTube audio fetch.
+# The core app runs on the Python standard library alone; install these into .venv:
+#   python3 -m venv .venv && .venv/bin/pip install -r requirements-audio.txt
+faster-whisper==1.2.1
+# faster-whisper 1.2.1 passes an argument PyAV 16+ removed; keep PyAV 15.
+av==15.1.0
+# Only used when YOUTUBE_AUDIO_DOWNLOAD=1. Needs Deno or Node for YouTube's player JS.
+yt-dlp[default]==2026.10.26
