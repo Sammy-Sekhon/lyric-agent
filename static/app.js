@@ -160,7 +160,7 @@ function setHeading(title,artist,kicker='Lyric Agent'){$('song-title').textConte
 function stage(...children){document.querySelector('.stage').classList.remove('bare');const box=$('lyric-lines');rowsById=new Map();activeId=nextId=undefined;box.classList.add('is-empty');box.classList.remove('untimed');box.replaceChildren(...children);$('resync').hidden=true;}
 const DEFAULT_PROVENANCE='Lyrics from LRCLIB · translations saved locally · audio never downloaded.';
 function welcome(){
-  $('offset').hidden=true;$('link-video').hidden=true;$('link-form').hidden=true;
+  $('offset').hidden=true;$('link-video').hidden=true;$('link-form').hidden=true;$('roman-toggle').hidden=true;
   $('provenance').textContent=DEFAULT_PROVENANCE;
   root.style.setProperty('--h1',258);root.style.setProperty('--h2',316);root.style.setProperty('--h3',196);
   setHeading('Every line, understood.','Translations that move with the music.');$('timing-status').hidden=true;
@@ -185,7 +185,8 @@ function renderLyrics(data){
     const row=element('div',null,'lyric');row.dataset.id=line.id;
     const orig=element('p',line.original,'orig');orig.dir='auto';
     const trans=element('p',line.translation,'trans');trans.dir='auto';trans.lang=lang;
-    row.append(orig,trans);
+    // Latin-script readings (romanization), filled in by applyRoman when available.
+    row.append(orig,element('p','','roman roman-orig'),trans,element('p','','roman roman-trans'));
     const ask=element('button',null,'explain-btn');ask.type='button';ask.title='Explain this line';ask.setAttribute('aria-label',`Explain: ${line.original}`);
     ask.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.9 5.6L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.4z"/></svg>';
     ask.onclick=e=>{e.stopPropagation();openExplain(line);};ask.onkeydown=e=>e.stopPropagation();
@@ -213,6 +214,7 @@ function showArtifact(data){
   const [label,detail]=TIMING[timingSource(data)]||TIMING.none;const pill=$('timing-status');pill.hidden=false;pill.textContent=label;pill.title=data.timing_note||detail;pill.dataset.source=timingSource(data);
   renderLyrics(data);$('provenance').textContent=provenance(data);
   renderOffset();$('link-video').hidden=false;$('link-form').hidden=true;
+  renderRomanToggle();ensureRomanization();
   $('link-video').textContent=data.music?.provider==='youtube'?'Use another YouTube video':'Link YouTube video';
   for(const b of document.querySelectorAll('#library .saved'))b.classList.toggle('current',b.dataset.id===data.id);
   updatePlayer(source.snapshot());
@@ -464,6 +466,63 @@ async function openExplain(line,lookup=false){
 $('explain-close').onclick=closeExplain;
 $('explain-lookup').onclick=()=>{const id=$('explain').dataset.line;const line=artifact?.lines.find(l=>l.id===id);if(line)openExplain(line,true);};
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('explain').hidden)closeExplain();});
+
+/* ---------- Reading aid: romanization / transliteration ---------- */
+// A word needs a reading when most of its letters are non-Latin (look-alike letters hidden in
+// Latin words, e.g. a Cyrillic "е" in French lyrics, do not count). Mirrors romanize.py.
+const FOREIGN=/(?![\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}])\p{L}/u;
+const foreignWord=w=>{const letters=[...w].filter(c=>/\p{L}/u.test(c));return letters.length&&letters.filter(c=>FOREIGN.test(c)).length*2>letters.length;};
+const needsReading=text=>(text||'').split(/\s+/).some(foreignWord);
+const needsRoman=data=>!!data?.lines?.some(l=>needsReading(l.original)||needsReading(l.translation));
+const STYLES=['off','romanized','transliterated'];
+const romanStyle=()=>STYLES.includes(store.get('lyric-roman'))?store.get('lyric-roman'):'off';
+const romanizing=new Set();  // "artifactId:style" being generated
+function renderRomanToggle(){
+  const box=$('roman-toggle');box.hidden=!needsRoman(artifact);
+  for(const b of box.querySelectorAll('button')){
+    const busy=romanizing.has(`${artifact?.id}:${b.dataset.style}`);
+    b.setAttribute('aria-pressed',b.dataset.style===romanStyle());b.classList.toggle('busy',busy);
+    b.textContent={off:'Script',romanized:'Romanized',transliterated:'Transliterated'}[b.dataset.style]+(busy?'…':'');
+  }
+  applyRoman();
+}
+function applyRoman(){
+  const style=romanStyle(),data=style==='off'?null:artifact?.romanization?.[style];
+  $('lyric-lines').dataset.roman=data?'on':'off';
+  if(!data||!artifact)return;
+  for(const line of artifact.lines){
+    const row=rowsById.get(line.id);if(!row)continue;
+    row.querySelector('.roman-orig').textContent=data.original?.[line.id]||'';
+    row.querySelector('.roman-trans').textContent=data.translation?.[line.id]||'';
+  }
+  if(activeId||nextId)scrollToLine(activeId||nextId,true);
+}
+// Generated once per song and style by the romanizer agent, then stored with the translation.
+async function ensureRomanization(style=romanStyle()){
+  const data=artifact,key=`${data?.id}:${style}`;
+  if(style==='off'||!data||data.romanization?.[style]||!needsRoman(data)||romanizing.has(key))return;
+  romanizing.add(key);renderRomanToggle();
+  try{
+    const res=await api('/api/romanize',{artifact_id:data.id,style,model:chosenModel()});
+    let roman=res.romanization;
+    if(!roman){const job=await watchJob(res.job_id,()=>{},()=>{});if(job.status!=='complete')throw Error(job.error||'It failed.');roman=job.artifact;}
+    data.romanization={...data.romanization,[style]:roman};
+  }catch(e){message(`${style==='romanized'?'Romanization':'Transliteration'}: ${e.message}`);}
+  finally{
+    romanizing.delete(key);
+    // The song may have been reopened (a new object) while this ran.
+    if(artifact?.id===data.id){if(data.romanization?.[style]&&!artifact.romanization?.[style])artifact.romanization={...artifact.romanization,[style]:data.romanization[style]};renderRomanToggle();}
+  }
+}
+function setRomanStyle(style){
+  if(!needsRoman(artifact))return;
+  store.set('lyric-roman',style);renderRomanToggle();ensureRomanization(style);
+}
+for(const b of $('roman-toggle').querySelectorAll('button'))b.onclick=()=>setRomanStyle(b.dataset.style);
+document.addEventListener('keydown',e=>{
+  if(e.key.toLowerCase()!=='r'||e.metaKey||e.ctrlKey||e.altKey||e.target.closest('input,select,textarea,[contenteditable]'))return;
+  setRomanStyle(STYLES[(STYLES.indexOf(romanStyle())+1)%STYLES.length]);
+});
 
 /* ---------- Sync nudge and YouTube linking ---------- */
 function renderOffset(){

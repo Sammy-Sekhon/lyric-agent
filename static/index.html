@@ -102,6 +102,11 @@
       <div class="stage-tools">
         <span id="timing-status" class="pill" hidden></span>
         <button type="button" id="link-video" class="ghost small" hidden>Link YouTube video</button>
+        <div class="segmented reading-toggle" id="roman-toggle" role="group" aria-label="Reading aid for non-Latin scripts (R cycles)" hidden>
+          <button type="button" data-style="off" aria-pressed="true" title="Script only">Script</button>
+          <button type="button" data-style="romanized" aria-pressed="false" title="Everyday romanization, as fans write lyrics online">Romanized</button>
+          <button type="button" data-style="transliterated" aria-pressed="false" title="Precise transliteration with diacritics (ISO 15919, ALA-LC, Pinyin…)">Transliterated</button>
+        </div>
         <div class="segmented" id="view-toggle" role="group" aria-label="Lyric display">
           <button type="button" data-view="both" aria-pressed="true">Both</button>
           <button type="button" data-view="original" aria-pressed="false">Original</button>

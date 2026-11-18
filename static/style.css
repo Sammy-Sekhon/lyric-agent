@@ -307,3 +307,11 @@ input.needed{border-color:rgba(255,179,138,.55);box-shadow:0 0 0 3px rgba(255,17
 .music-now[data-state=playing] .music-dot{background:#5be49b;opacity:1;box-shadow:0 0 0 4px rgb(91 228 155 / .15)}
 .music-now[data-state=paused] .music-dot{background:#f5c46b;opacity:1}
 .music-now[data-state=error] .music-dot{background:#ff7a7a;opacity:1}
+
+/* Romanization: Latin-script readings under non-Latin lines */
+.roman{display:none;margin:4px 0 0;font:500 clamp(14px,1.3vw,19px)/1.4 var(--sans);font-style:italic;letter-spacing:.005em;color:var(--muted);white-space:pre-wrap;text-wrap:balance}
+.lyrics[data-roman=on] .roman:not(:empty){display:block}
+.lyrics[data-view=original] .roman-trans,.lyrics[data-view=translation] .roman-orig{display:none!important}
+.roman-trans{font-size:clamp(13px,1.15vw,17px)}
+.lyric.active .roman{color:rgba(245,245,247,.82)}
+.reading-toggle button.busy{cursor:progress;opacity:.8}

@@ -187,6 +187,18 @@ class Store:
             db.execute('UPDATE artifacts SET payload=? WHERE id=?', (json.dumps(artifact), artifact_id))
         return artifact['offset']
 
+    def set_romanization(self, artifact_id, style, romanization):
+        """Attach a Latin-script reading ('romanized' or 'transliterated', generated once per
+        song and style) to a saved translation."""
+        with self.connect() as db:
+            row = db.execute('SELECT payload FROM artifacts WHERE id=?', (artifact_id,)).fetchone()
+            if row is None:
+                return None
+            artifact = json.loads(row[0])
+            artifact['romanization'] = (artifact.get('romanization') or {}) | {style: romanization}
+            db.execute('UPDATE artifacts SET payload=? WHERE id=?', (json.dumps(artifact), artifact_id))
+        return artifact
+
     def delete(self, artifact_id):
         """Remove a saved translation and its cached line explanations. Returns True if it existed."""
         with self.connect() as db:

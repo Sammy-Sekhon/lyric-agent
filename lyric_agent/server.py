@@ -13,6 +13,7 @@ from .core import Store
 from .providers import AzureModel, LrcLib, OllamaModel, ProviderError, Wikidata, Wikipedia, YouTube
 from .music_app import MusicApp, MusicAppError
 from .explain import Explainer, cache_key as explanation_key
+from .romanize import STYLES, Romanizer, romanization_items
 from .agent import Agent, NeedsUserInput, PlaybackGate
 from .matching import match_record
 from .local_audio import LocalLyrics, validate_track
@@ -257,6 +258,24 @@ class Handler(BaseHTTPRequestHandler):
                 if cached and not (lookup and not cached['used_wikipedia']):
                     return self.respond(200, {'explanation': cached})
                 task = lambda emit, gate: Explainer(model, WIKI, STORE, emit).run(artifact, line_id, lookup)
+                return self.respond(202, {'job_id': start_job(task)})
+            if self.path == '/api/romanize':
+                artifact_id = body.get('artifact_id')
+                if not isinstance(artifact_id, str) or not re.fullmatch(r'[a-f0-9]{24}', artifact_id):
+                    raise ValueError('Choose a saved translation to romanize.')
+                artifact = STORE.get(artifact_id)
+                if artifact is None:
+                    return self.respond(404, {'error': 'That translation is not in your library.'})
+                style = body.get('style', 'romanized')
+                if style not in STYLES:
+                    raise ValueError('Style must be "romanized" or "transliterated".')
+                cached = (artifact.get('romanization') or {}).get(style)
+                if cached:
+                    return self.respond(200, {'romanization': cached})
+                if not romanization_items(artifact):  # already all Latin script: nothing to do
+                    return self.respond(200, {'romanization': {'original': {}, 'translation': {}, 'style': style}})
+                model = pick_model(body)
+                task = lambda emit, gate: Romanizer(model, STORE, emit).run(artifact, style)
                 return self.respond(202, {'job_id': start_job(task)})
             if self.path == '/api/lyrics':
                 track = validate_track(body.get('track'))

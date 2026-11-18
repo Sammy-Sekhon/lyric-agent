@@ -195,6 +195,25 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.call(f"/api/library/{'0' * 24}/offset", {'offset': 0})[0], 404)
         server.STORE.set_offset(self.artifact['id'], 0)
 
+    def test_romanize_route(self):
+        from unittest.mock import patch
+        status, body = self.call('/api/romanize', {'artifact_id': self.artifact['id']})
+        self.assertEqual((status, body), (200, {'romanization': {'original': {}, 'translation': {}, 'style': 'romanized'}}))  # Latin only: no model
+        record = dict(DEMO_RECORD, id='pa-x', syncedLyrics='[00:01.00]ਤੇਰੇ ਬਿਨਾ\n[00:05.00]')
+        punjabi = server.STORE.save(record, 'English', 'test-model', [{'id': 'L001', 'translation': 'Without you'}])
+        with patch.object(server.MODEL, 'key', 'test-only'), patch.object(server.MODEL, 'endpoint', 'https://x.test'), \
+                patch.object(server.MODEL, 'name', 'luna'), patch.object(server, 'start_job', return_value='job'):
+            self.assertEqual(self.call('/api/romanize', {'artifact_id': punjabi['id']}), (202, {'job_id': 'job'}))
+            cached = {'original': {'L001': 'tere bina'}, 'translation': {}}
+            server.STORE.set_romanization(punjabi['id'], 'romanized', cached)
+            self.assertEqual(self.call('/api/romanize', {'artifact_id': punjabi['id']}), (200, {'romanization': cached}))
+            # The other style is generated separately.
+            self.assertEqual(self.call('/api/romanize', {'artifact_id': punjabi['id'], 'style': 'transliterated'}), (202, {'job_id': 'job'}))
+            self.assertEqual(self.call('/api/romanize', {'artifact_id': punjabi['id'], 'style': 'x'})[0], 400)
+        self.assertEqual(self.call('/api/romanize', {'artifact_id': '../x'})[0], 400)
+        self.assertEqual(self.call('/api/romanize', {'artifact_id': '0' * 24})[0], 404)
+        server.STORE.delete(punjabi['id'])
+
     def test_posts_require_the_app_header(self):
         status, _ = self.call('/api/explain', {'artifact_id': 'x', 'line_id': 'L001'}, {'X-Lyric-Agent': '0'})
         self.assertEqual(status, 403)
