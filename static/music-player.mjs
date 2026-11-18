@@ -1,6 +1,6 @@
 // The active player's own clock (HTMLAudioElement or YouTube embed) drives highlighting.
 // Local audio remains in this browser; YouTube audio is never downloaded.
-const PLAYBACK=new Set(['local_audio','youtube']);
+const PLAYBACK=new Set(['local_audio','youtube','apple_music']);
 export function activeLineId(lines, seconds, artifactMusic, currentId, currentProvider='local_audio') {
   if (!PLAYBACK.has(artifactMusic?.provider) || artifactMusic.provider !== currentProvider || !Number.isFinite(seconds)) return null;
   // YouTube alternates were checked server-side against the same timing tolerance.

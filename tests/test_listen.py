@@ -208,7 +208,8 @@ class ListeningAgentTests(unittest.TestCase):
         self.assertAlmostEqual(artifact['lines'][0]['start'], 9.0)
         rejected = [e for e in events if e.get('tool') == 'segment_transcript' and e['ok'] is False]
         self.assertEqual(len(rejected), 1)
-        transcript_result = next(m for m in model.messages if m['role'] == 'tool' and '"next": "segment_transcript"' in m['content'])
+        transcript_result = next(m for m in model.messages if m['role'] == 'tool'
+                                 and json.loads(m['content']).get('next') == 'segment_transcript')
         self.assertIn('0:The', transcript_result['content'])
 
     def test_long_lines_are_split_at_pauses_with_text_kept_in_place(self):
@@ -253,6 +254,36 @@ class ListeningAgentTests(unittest.TestCase):
         self.assertIn('The recording was already transcribed; use the existing transcript.', errors)
         # Same language twice is refused; one retry in a different language is allowed; no third.
         self.assertEqual([c[2] for c in listener.calls], ['en', 'es'])
+
+    def test_empty_lrclib_entry_falls_through_to_transcription(self):
+        # Real LRCLIB shape for "Baile Inolvidable": a lone timestamp and no words.
+        empty = {'id': 30348947, 'trackName': 'Baile Inolvidable', 'artistName': 'Bad Bunny', 'albumName': '',
+                 'duration': 31, 'syncedLyrics': '[00:20.73] ', 'plainLyrics': None, 'instrumental': False}
+
+        class Lyrics:
+            track = {'id': 'a' * 64, 'provider': 'local_audio', 'duration': 31, 'title': 'Baile Inolvidable', 'artist': 'Bad Bunny'}
+
+            def fetch(self, record_id):
+                return copy.deepcopy(empty) | {'music': dict(self.track)}
+        lines = [{'first_word': 0, 'last_word': 5, 'text': LINES[0]}, {'first_word': 6, 'last_word': 12, 'text': LINES[1]},
+                 {'first_word': 13, 'last_word': 18, 'text': LINES[2]}, {'first_word': 19, 'last_word': 24, 'text': LINES[3]}]
+        steps = [('fetch_lyrics', {}), ('validate_lyrics', {}), ('transcribe_audio', {'language': 'es'}),
+                 ('segment_transcript', {'lines': lines})] + FINISH
+        events = []
+        with tempfile.TemporaryDirectory() as temp:
+            artifact = Agent(ScriptedModel(steps), Lyrics(), Store(Path(temp) / 't.sqlite'), events.append,
+                             listener=FakeListener()).run(30348947, 'English')
+        first_error = next(e['message'] for e in events if e.get('ok') is False)
+        self.assertIn('empty entry', first_error)
+        self.assertIn('transcribe_audio', first_error)
+        self.assertEqual(artifact['timing_source'], 'transcribed')
+        self.assertEqual(artifact['title'], 'Baile Inolvidable')
+        self.assertEqual(len(artifact['lines']), 4)
+
+    def test_lyric_line_counts_ignore_empty_timestamps(self):
+        from lyric_agent.core import lyric_line_counts
+        self.assertEqual(lyric_line_counts({'syncedLyrics': '[04:20.73] ', 'plainLyrics': None}), (0, 0))
+        self.assertEqual(lyric_line_counts({'syncedLyrics': '[00:01.00]Hola\n[00:02.00]\n[00:03.00]Adiós', 'plainLyrics': 'Hola\n\nAdiós'}), (2, 2))
 
     def test_local_file_without_lyrics_requires_listener(self):
         class Local:

@@ -4,6 +4,7 @@ import json
 import math
 import re
 import sqlite3
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -52,6 +53,15 @@ def parse_lyrics(record):
     return lines, 'untimed'
 
 
+def lyric_line_counts(record):
+    """(timed lines with words, plain lines with words). LRCLIB has many empty entries,
+    e.g. syncedLyrics == "[04:20.73] ", that look synced but contain no lyrics."""
+    synced = sum(1 for row in (record.get('syncedLyrics') or '').splitlines()
+                 if STAMP.search(row) and STAMP.sub('', row).strip())
+    plain = sum(1 for row in (record.get('plainLyrics') or '').splitlines() if row.strip())
+    return synced, plain
+
+
 def strip_timing(record):
     """Make a record reading-only: keep its text, drop every timestamp."""
     if not record.get('plainLyrics'):
@@ -61,7 +71,8 @@ def strip_timing(record):
     return record
 
 
-def validate_translation(lines, translations):
+def validate_translation(lines, translations, target=None):
+    from .languages import script_problem
     errors = []
     if not isinstance(translations, list):
         return ['translations must be a list']
@@ -76,6 +87,8 @@ def validate_translation(lines, translations):
             errors.append(f"Empty translation for {row.get('id')}")
         elif len(row['translation']) > 4000:
             errors.append('Translation exceeds per-line length limit')
+        elif target and (problem := script_problem(row['translation'], target)):
+            errors.append(f"{row.get('id')} {problem}; rewrite it in {target}")
     if ids != expected:
         errors.append('Return every source ID exactly once, in source order. Expected: ' + ', '.join(expected))
     return errors
@@ -94,6 +107,8 @@ class Store:
             # Videos whose owners refused embedding in this app (YouTube 100/101/150).
             db.execute('CREATE TABLE IF NOT EXISTS blocked_videos (video_id TEXT PRIMARY KEY, code INTEGER, created TEXT)')
             db.execute('CREATE TABLE IF NOT EXISTS explanations (cache_key TEXT PRIMARY KEY, created TEXT, payload TEXT)')
+            # YouTube search results: each search costs daily quota, so repeats are served locally.
+            db.execute('CREATE TABLE IF NOT EXISTS youtube_searches (query TEXT PRIMARY KEY, stamp REAL, payload TEXT)')
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=10)
@@ -134,6 +149,51 @@ class Store:
         with self.connect() as db:
             row = db.execute('SELECT payload FROM artifacts WHERE id=?', (artifact_id,)).fetchone()
         return json.loads(row[0]) if row else None
+
+    def cached_search(self, query, max_age, now=None):
+        with self.connect() as db:
+            row = db.execute('SELECT stamp, payload FROM youtube_searches WHERE query=?', (query,)).fetchone()
+        if row and (now if now is not None else time.time()) - row[0] <= max_age:
+            return json.loads(row[1])
+        return None
+
+    def cache_search(self, query, results, now=None):
+        with self.connect() as db:
+            db.execute('INSERT OR REPLACE INTO youtube_searches VALUES (?, ?, ?)',
+                       (query, now if now is not None else time.time(), json.dumps(results, ensure_ascii=False)))
+
+    def relink(self, artifact_id, music):
+        """Copy a saved translation onto a different recording (no new model run).
+
+        The original stays in the library; linking the same video again returns the same copy."""
+        with self.connect() as db:
+            row = db.execute('SELECT cache_key, payload FROM artifacts WHERE id=?', (artifact_id,)).fetchone()
+            if row is None:
+                return None
+            key = f"{row[0]}|linked:{music['provider']}:{music['id']}"
+            copy = json.loads(row[1]) | {'music': music, 'offset': 0.0, 'linked_from': artifact_id}
+            copy['id'] = hashlib.sha256(key.encode()).hexdigest()[:24]
+            db.execute('INSERT OR REPLACE INTO artifacts VALUES (?, ?, ?, ?)',
+                       (copy['id'], key, datetime.now(timezone.utc).isoformat(), json.dumps(copy)))
+        return copy
+
+    def set_offset(self, artifact_id, offset):
+        """Per-song sync nudge in seconds (positive = lyrics appear later)."""
+        with self.connect() as db:
+            row = db.execute('SELECT payload FROM artifacts WHERE id=?', (artifact_id,)).fetchone()
+            if row is None:
+                return None
+            artifact = json.loads(row[0]) | {'offset': round(float(offset), 2)}
+            db.execute('UPDATE artifacts SET payload=? WHERE id=?', (json.dumps(artifact), artifact_id))
+        return artifact['offset']
+
+    def delete(self, artifact_id):
+        """Remove a saved translation and its cached line explanations. Returns True if it existed."""
+        with self.connect() as db:
+            gone = db.execute('DELETE FROM artifacts WHERE id=?', (artifact_id,)).rowcount
+            prefix = artifact_id + ':'  # explanation keys start with "<artifact id>:"
+            db.execute('DELETE FROM explanations WHERE substr(cache_key, 1, ?) = ?', (len(prefix), prefix))
+        return bool(gone)
 
     def block_video(self, video_id, code=None):
         with self.connect() as db:

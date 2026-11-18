@@ -17,6 +17,7 @@
     <span class="chip" id="azure-chip"><i></i>Azure</span>
     <span class="chip" id="youtube-chip"><i></i>YouTube</span>
     <span class="chip" id="whisper-chip"><i></i>Whisper</span>
+    <span class="chip" id="local-chip"><i></i>Local model</span>
   </div>
 </header>
 
@@ -43,14 +44,28 @@
         <input id="title" required maxlength="200" placeholder="Song title">
         <label for="artist">Artist</label>
         <input id="artist" required maxlength="200" placeholder="Artist">
+        <label id="model-label">Language model</label>
+        <div class="segmented model-toggle" id="model-toggle" role="group" aria-labelledby="model-label"></div>
+        <p id="model-note" class="hint"></p>
         <label for="language">Translate into</label>
         <select id="language" disabled><option>Loading…</option></select>
+        <p id="language-note" class="hint"></p>
         <button type="submit" id="discover" class="primary" disabled>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.9 5.6L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.4z"/></svg>
           Find, play &amp; translate
         </button>
       </form>
       <p id="discover-note" class="hint">The agent finds the lyrics and a recording whose length matches them, then translates the whole song. Nothing is downloaded.</p>
+
+      <details id="music-mode" hidden>
+        <summary>Follow the Music app on this Mac</summary>
+        <div class="music-now" id="music-now">
+          <span class="music-dot" id="music-dot" aria-hidden="true"></span>
+          <p id="music-state" class="hint" aria-live="polite">Checking the Music app…</p>
+        </div>
+        <button type="button" id="music-translate" class="primary" disabled>Translate what’s playing</button>
+        <p class="hint">Play a song in the Music app with your own subscription; the lyrics follow it here. No YouTube quota and nothing downloaded. Lyrics follow along when a synced lyric record matches the track’s length.</p>
+      </details>
 
       <details id="local-mode">
         <summary>Use your own audio file</summary>
@@ -86,6 +101,7 @@
       </div>
       <div class="stage-tools">
         <span id="timing-status" class="pill" hidden></span>
+        <button type="button" id="link-video" class="ghost small" hidden>Link YouTube video</button>
         <div class="segmented" id="view-toggle" role="group" aria-label="Lyric display">
           <button type="button" data-view="both" aria-pressed="true">Both</button>
           <button type="button" data-view="original" aria-pressed="false">Original</button>
@@ -115,13 +131,29 @@
       </div>
     </aside>
 
+    <form id="link-form" class="link-form" hidden>
+      <label for="link-url">Play this translation with a YouTube video</label>
+      <div class="link-row">
+        <input id="link-url" type="url" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off" required>
+        <button type="submit" class="primary small">Link</button>
+        <button type="button" id="link-cancel" class="ghost small">Cancel</button>
+      </div>
+      <p class="hint">No search needed, so this works even when YouTube’s search quota is used up. The video should be the same recording (same length).</p>
+    </form>
+
     <footer class="transport">
       <button type="button" id="play" class="play" disabled aria-label="Play">
         <svg class="i-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>
         <svg class="i-pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z"/></svg>
       </button>
       <div class="scrub">
-        <div class="transport-meta"><strong id="source-label">Player</strong><span id="playback-note">Choose a song to begin</span></div>
+        <div class="transport-meta"><strong id="source-label">Player</strong><span id="playback-note">Choose a song to begin</span>
+          <span class="offset" id="offset" hidden>
+            <button type="button" id="offset-earlier" title="Lyrics earlier ( [ ); Shift for 1 s" aria-label="Show lyrics earlier">−</button>
+            <output id="offset-value" title="Lyric sync offset. Double-click to reset.">Sync 0.0 s</output>
+            <button type="button" id="offset-later" title="Lyrics later ( ] ); Shift for 1 s" aria-label="Show lyrics later">+</button>
+          </span>
+        </div>
         <div class="bar-row">
           <output id="elapsed">0:00</output>
           <input id="position" type="range" min="0" max="1" step="0.05" value="0" disabled aria-label="Playback position">

@@ -45,6 +45,20 @@ class LocalTests(unittest.TestCase):
         self.assertEqual(LANGUAGES['Punjabi (Shahmukhi)'], 'pa-Arab')
         self.assertGreaterEqual(len(LANGUAGES), 30)
 
+    def test_featured_artist_credits_still_match_but_other_artists_do_not(self):
+        from lyric_agent.matching import same_artist
+        self.assertTrue(same_artist('Karan Aujla', 'Karan Aujla & MXRCI'))
+        self.assertTrue(same_artist('Bad Bunny feat. Chencho Corleone', 'Bad Bunny'))
+        self.assertTrue(same_artist('GIMS, Morad', 'Morad feat. GIMS'))
+        self.assertFalse(same_artist('Karan Aujla', 'Sidhu Moose Wala'))
+        self.assertFalse(same_artist('Karan', 'Karan Aujla'))  # whole names only, not fragments
+        self.assertFalse(same_artist('MXRCI', 'Karan Aujla'))
+        record = dict(RECORD, artistName='Singer & Guest')
+        class P:
+            def fetch(self, record_id):
+                return dict(record)
+        self.assertEqual(LocalLyrics(P(), TRACK).fetch(1)['syncedLyrics'], RECORD['syncedLyrics'])  # timing kept
+
     def test_indic_vowel_marks_remain_distinct_when_matching(self):
         self.assertNotEqual(normalized('ਕਲਾ'), normalized('ਕਲ'))
         self.assertEqual(normalized('Song — Live!'), normalized('song live'))

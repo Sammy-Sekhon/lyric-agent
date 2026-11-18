@@ -126,6 +126,44 @@ class BlockedVideoTests(unittest.TestCase):
         self.assertIn('1 other candidate video(s) remain', refusal['message'])
         self.assertEqual(artifact['music']['id'], 'secondVideo')
 
+    def test_playable_videos_rank_first_and_the_model_sees_at_most_eight(self):
+        ids = [f'video{n:06d}' for n in range(12)]
+        verdict = lambda v: {'playable': True if v in ('video000009', 'video000010') else None, 'code': None}
+        self.discover(SEARCH + [select('video000009')] + FINISH, ids, set(), verdict)
+        shown = [r['video_id'] for r in self.video_result()['results']]
+        self.assertEqual(len(shown), 8)
+        self.assertEqual(shown[:2], ['video000009', 'video000010'])
+
+    def test_tool_tries_query_variants_itself_when_nothing_plays(self):
+        queries = []
+
+        class Videos:
+            def search(self, query):
+                queries.append(query)
+                return [video('blockedVid1')] if len(queries) == 1 else [video('lyricVideo1', 'Across the Window (Lyrics)')]
+        events, model = [], ScriptedModel(SEARCH + [select('lyricVideo1')] + FINISH)
+        verify = lambda vids: {v: {'playable': v != 'blockedVid1', 'code': 150} for v in vids}
+        artifact = Agent(model, FakeLyrics(), self.store, events.append, Videos(), verify=verify).discover('Across the Window', 'Sample', 'Spanish')
+        self.assertEqual(queries, ['Sample Across the Window audio', 'Sample Across the Window lyrics'])
+        self.assertEqual(artifact['music']['id'], 'lyricVideo1')
+        self.assertEqual(len(model.calls), 6)  # no extra model turn for the variant search
+        note = next(json.loads(m['content'])['note'] for m in model.messages if m['role'] == 'tool' and 'also searched' in m['content'])
+        self.assertIn('Sample Across the Window lyrics', note)
+
+    def test_automatic_variants_are_capped_per_job(self):
+        queries = []
+
+        class Videos:
+            def search(self, query):
+                queries.append(query)
+                return [video(f'blocked{len(queries):04d}')]
+        steps = SEARCH + [('search_music_video', {'query': 'second query', 'match_lyrics_record_id': 7})] + FINISH
+        verify = lambda vids: {v: {'playable': False, 'code': 150} for v in vids}
+        agent = Agent(ScriptedModel(steps), FakeLyrics(), self.store, lambda e: None, Videos(), verify=verify)
+        with self.assertRaises(NeedsUserInput):
+            agent.discover('Across the Window', 'Sample', 'Spanish')
+        self.assertEqual(len(queries), 4)  # 2 model searches + 2 automatic variants in total
+
     def test_unverified_playback_continues(self):
         artifact = self.discover(SEARCH + [select('playableVd1')] + FINISH, ['playableVd1'], set(),
                                  lambda v: {'playable': None, 'code': None})

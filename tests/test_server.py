@@ -82,6 +82,119 @@ class ServerTests(unittest.TestCase):
             status, body = self.call('/api/explain', {'artifact_id': self.artifact['id'], 'line_id': 'L001'})
             self.assertEqual((status, body['explanation']['explanation']), (200, 'Cached.'))
 
+    def test_model_choice_is_validated(self):
+        status, body = self.call('/api/discover', {'title': 'A', 'artist': 'B', 'target': 'Spanish', 'model': 'gpt-x'})
+        self.assertEqual((status, body['error']), (400, 'Choose model "azure" or "local".'))
+        server.LOCAL._checked = (time.monotonic(), False)  # pretend Ollama is not running
+        status, body = self.call('/api/discover', {'title': 'A', 'artist': 'B', 'target': 'Spanish', 'model': 'local'})
+        self.assertEqual(status, 503)
+        self.assertIn('ollama pull', body['error'])
+        server.LOCAL._checked = (time.monotonic(), True)  # pretend Ollama has the model
+        saved_languages = server.LOCAL.languages
+        server.LOCAL.languages = [l for l in saved_languages if l != 'Punjabi (Shahmukhi)']  # e.g. a Qwen3 model
+        try:
+            status, body = self.call('/api/discover', {'title': 'A', 'artist': 'B', 'target': 'Punjabi (Shahmukhi)', 'model': 'local'})
+            self.assertEqual(status, 400)
+            self.assertIn('does not support Punjabi (Shahmukhi)', body['error'])
+            _, status_body = self.call('/api/status')
+            self.assertNotIn('Punjabi (Shahmukhi)', status_body['models'][1]['languages'])
+        finally:
+            server.LOCAL.languages = saved_languages
+            server.LOCAL._checked = (0.0, False)
+        _, status_body = self.call('/api/status')
+        self.assertEqual([m['id'] for m in status_body['models']], ['azure', 'local'])
+
+    def test_library_entries_can_be_removed(self):
+        extra = server.STORE.save(DEMO_RECORD, 'German', 'test-model', DEMO_TRANSLATIONS)
+        self.assertEqual(self.call(f"/api/library/{extra['id']}/delete", {})[0], 200)
+        self.assertEqual(self.call(f"/api/library/{extra['id']}/delete", {})[0], 404)
+        self.assertEqual(self.call('/api/library/../../etc/delete', {})[0], 400)
+        self.assertNotIn(extra['id'], [a['id'] for a in self.call('/api/library')[1]['artifacts']])
+        status, _ = self.call(f"/api/library/{self.artifact['id']}/delete", {}, {'X-Lyric-Agent': '0'})
+        self.assertEqual(status, 403)
+
+    def test_used_up_search_quota_no_longer_blocks_discovery(self):
+        # The agent first looks on the artist's official channel, which needs no search quota.
+        from unittest.mock import patch
+        server.VIDEOS.exhausted_until = time.time() + 3600
+        try:
+            with patch.object(server.MODEL, 'key', 'test-only'), patch.object(server.MODEL, 'endpoint', 'https://x.test'), \
+                    patch.object(server.MODEL, 'name', 'luna'), patch.object(server.VIDEOS, 'key', 'test-only'), \
+                    patch.object(server, 'start_job', return_value='job') as start:
+                status, body = self.call('/api/discover', {'title': 'A', 'artist': 'B', 'target': 'Spanish'})
+            self.assertEqual((status, body), (202, {'job_id': 'job'}))
+            start.assert_called_once()
+            _, status_body = self.call('/api/status')
+            self.assertTrue(status_body['youtube_quota']['exhausted'])
+        finally:
+            server.VIDEOS.exhausted_until = 0.0
+
+    def test_music_app_routes(self):
+        from unittest.mock import patch
+        from lyric_agent.music_app import MusicAppError
+        track = {'provider': 'apple_music', 'id': '2A85EF14537DAC46', 'title': 'Ace', 'artist': 'Shubh',
+                 'album': 'EP', 'duration': 165.0}
+
+        class FakeMusic:
+            available = True
+            playing = track
+
+            def now(self):
+                return {'running': True, 'state': 'playing', 'track': self.playing, 'position': 3.0, 'sampled_at': 1.0}
+
+            def control(self, action, position=None):
+                if action not in ('toggle', 'seek'):
+                    raise ValueError('Action must be play, pause, toggle or seek.')
+                return self.now()
+        music = FakeMusic()
+        with patch.object(server, 'MUSIC', music), patch.object(server.MODEL, 'key', 'test-only'), \
+                patch.object(server.MODEL, 'endpoint', 'https://x.test'), patch.object(server.MODEL, 'name', 'luna'), \
+                patch.object(server, 'start_job', return_value='job') as start:
+            self.assertTrue(self.call('/api/status')[1]['apple_music']['available'])
+            self.assertEqual(self.call('/api/music/now')[1]['track']['title'], 'Ace')
+            self.assertEqual(self.call('/api/music/control', {'action': 'seek', 'position': 10})[0], 200)
+            self.assertEqual(self.call('/api/music/control', {'action': 'quit'})[0], 400)
+            status, body = self.call('/api/music/translate', {'target': 'English'})
+            self.assertEqual((status, body['job_id'], body['track']['id']), (202, 'job', track['id']))
+            self.assertEqual(self.call('/api/music/translate', {'target': 'Klingon'})[0], 400)
+            music.playing = None
+            status, body = self.call('/api/music/translate', {'target': 'English'})
+            self.assertEqual(status, 409)
+            self.assertIn('Nothing is playing', body['error'])
+            self.assertEqual(start.call_count, 1)
+            music.now = lambda: (_ for _ in ()).throw(MusicAppError('permission needed'))
+            self.assertEqual(self.call('/api/music/now'), (409, {'error': 'permission needed'}))
+        music.available = False
+        with patch.object(server, 'MUSIC', music):  # other computers: the feature is simply absent
+            self.assertFalse(self.call('/api/status')[1]['apple_music']['available'])
+            self.assertEqual(self.call('/api/music/now')[0], 503)
+            self.assertEqual(self.call('/api/music/translate', {'target': 'English'})[0], 503)
+
+    def test_link_youtube_video_without_search(self):
+        video = {'video_id': 'ZMJaSVW6rmQ', 'title': 'Across (Official Audio)', 'channel': 'Sample - Topic',
+                 'duration': 24, 'topic_channel': True}
+        from unittest.mock import patch
+        with patch.object(server.VIDEOS, 'video', return_value=video) as lookup:
+            status, body = self.call(f"/api/library/{self.artifact['id']}/link", {'url': 'https://youtu.be/ZMJaSVW6rmQ'})
+            self.assertEqual(status, 200)
+            lookup.assert_called_once_with('ZMJaSVW6rmQ')
+            self.assertEqual(body['artifact']['music']['id'], 'ZMJaSVW6rmQ')
+            with patch.object(server.VIDEOS, 'video', return_value=video | {'duration': 60}):
+                status, body = self.call(f"/api/library/{self.artifact['id']}/link", {'url': 'ZMJaSVW6rmQ'})
+            self.assertEqual(status, 400)
+            self.assertIn('would not line up', body['error'])
+            status, _ = self.call(f"/api/library/{self.artifact['id']}/link", {'url': 'https://evil.example/x'})
+            self.assertEqual(status, 400)
+        server.STORE.delete(server.STORE.relink(self.artifact['id'], {'provider': 'youtube', 'id': 'ZMJaSVW6rmQ'})['id'])
+
+    def test_offset_is_validated_and_saved(self):
+        self.assertEqual(self.call(f"/api/library/{self.artifact['id']}/offset", {'offset': 1.25}), (200, {'offset': 1.25}))
+        self.assertEqual(server.STORE.get(self.artifact['id'])['offset'], 1.25)
+        for bad in (31, -31, True, '1', None):
+            self.assertEqual(self.call(f"/api/library/{self.artifact['id']}/offset", {'offset': bad})[0], 400, bad)
+        self.assertEqual(self.call(f"/api/library/{'0' * 24}/offset", {'offset': 0})[0], 404)
+        server.STORE.set_offset(self.artifact['id'], 0)
+
     def test_posts_require_the_app_header(self):
         status, _ = self.call('/api/explain', {'artifact_id': 'x', 'line_id': 'L001'}, {'X-Lyric-Agent': '0'})
         self.assertEqual(status, 403)

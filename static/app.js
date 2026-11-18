@@ -1,5 +1,8 @@
 import {LocalPlayer,activeLineId} from './music-player.mjs';
 import {YouTubePlayer,EMBED_REFUSED} from './youtube-player.mjs';
+import {songInfo} from './tags.mjs';
+import {groupLyricResults,selectionMessage} from './results.mjs';
+import {MusicAppPlayer,sameSong} from './music-app-player.mjs';
 
 const $=id=>document.getElementById(id);
 const root=document.documentElement;
@@ -11,6 +14,39 @@ const FOLLOW_PAUSE_MS=5000;
 const STEP={search_lyrics:'Searching the lyric catalog',search_music_video:'Looking for a matching recording',select_recording:'Pairing lyrics with a recording',fetch_lyrics:'Fetching lyrics',transcribe_audio:'Listening to the song on this computer',align_lyrics:'Lining the lyrics up with the vocals',segment_transcript:'Writing lyric lines from what was heard',validate_lyrics:'Reading every line',wikipedia_search:'Searching Wikipedia',wikipedia_page:'Reading Wikipedia',validate_translation:'Checking the translation',save_translation:'Saving your translation'};
 const TIMING={lrclib:['Synced','Line timestamps from LRCLIB'],aligned:['Auto-synced','Timed by listening to the audio on this computer'],transcribed:['Transcribed','Lyrics and timing heard by on-device speech recognition; expect misheard words'],none:['Unsynced','No timestamps for this recording; lyrics will not follow playback']};
 let localFile=null;
+// Which LLM runs the agents: 'azure' (GPT-6 Luna) or 'local' (open-weight model via Ollama).
+const modelInfo=id=>(status.models||[]).find(m=>m.id===id);
+const chosenModel=()=>$('model-toggle').dataset.value||'azure';
+const modelLabel=name=>(status.models||[]).find(m=>m.name===name)?.label||name;
+function renderModels(){
+  const box=$('model-toggle');box.replaceChildren();
+  const saved=store.get('lyric-model');
+  const pick=modelInfo(saved)?.available?saved:(status.models||[]).find(m=>m.available)?.id||'azure';
+  for(const m of status.models||[]){
+    const b=element('button',m.label);b.type='button';b.dataset.model=m.id;b.disabled=!m.available;
+    b.title=m.available?`${m.label} · ${m.where}`:(m.id==='local'?`Not available: start Ollama and pull ${m.name.replace('ollama/','')}`:'Not configured in .env');
+    b.onclick=()=>setModel(m.id);box.append(b);
+  }
+  setModel(pick);
+}
+// Only offer target languages the chosen model officially supports.
+function renderLanguages(){
+  const allowed=modelInfo(chosenModel())?.languages||Object.keys(languages);
+  const current=languages[$('language').value]?$('language').value:(languages[store.get('lyric-language')]?store.get('lyric-language'):null);
+  $('language').replaceChildren(...allowed.filter(name=>languages[name]).map(name=>{const o=element('option',name);o.value=name;return o;}));
+  $('language').value=allowed.includes(current)?current:(allowed.includes('Spanish')?'Spanish':allowed[0]);
+  const hidden=Object.keys(languages).filter(name=>!allowed.includes(name));
+  $('language-note').textContent=hidden.length?`Not offered with ${modelInfo(chosenModel()).label} (not in its official language list): ${hidden.join(', ')}.`:'';
+  if(current&&!allowed.includes(current))message(`${current} isn’t supported by ${modelInfo(chosenModel()).label}; switched to ${$('language').value}.`,'info');
+}
+function setModel(id){
+  $('model-toggle').dataset.value=id;store.set('lyric-model',id);
+  if(Object.keys(languages).length)renderLanguages();
+  for(const b of $('model-toggle').querySelectorAll('button'))b.setAttribute('aria-pressed',b.dataset.model===id);
+  const m=modelInfo(id);
+  $('model-note').textContent=!m?'':id==='local'?`${m.label} runs on ${m.where}: private and free, but several times slower than ${modelInfo('azure')?.label||'Azure'}.`:`${m.label} on ${m.where}.`;
+  controls();
+}
 const canListen=()=>!!status.transcription?.available;
 
 const time=t=>{t=Math.max(0,Number.isFinite(t)?t:0);return `${Math.floor(t/60)}:${String(Math.floor(t%60)).padStart(2,'0')}`;};
@@ -28,12 +64,18 @@ const initials=text=>(text||'♪').split(/\s+/).filter(Boolean).slice(0,2).map(w
 // Exactly one player is the active clock: the local file or the YouTube embed.
 const local=new LocalPlayer($('audio'),state=>{if(source===local)updatePlayer(state);},message);
 const youtube=new YouTubePlayer($('video'),state=>{if(source===youtube)updatePlayer(state);},message);
+// The macOS Music app (the user's own Apple Music playback), read through the local server.
+const musicApp=new MusicAppPlayer(()=>api('/api/music/now'),body=>api('/api/music/control',body),
+  state=>{if(source===musicApp)updatePlayer(state);renderMusicPanel();},{interval:()=>document.hidden?4000:1000});
 let source=local;
+const SOURCE_LABEL=new Map([[local,'Your audio'],[youtube,'YouTube'],[musicApp,'Music app']]);
 function useSource(next){
-  if(source!==next){(next===local?youtube:local).clear();source=next;if(next===youtube)$('audio-file').value='';}
-  $('source-label').textContent=next===youtube?'YouTube':'Your audio';
-  updatePlayer(source.snapshot());
+  if(source!==next){for(const p of [local,youtube,musicApp])if(p!==next)p.clear();source=next;if(next!==local)$('audio-file').value='';}
+  $('source-label').textContent=SOURCE_LABEL.get(next);
+  syncMusicPolling();updatePlayer(source.snapshot());
 }
+// Poll the Music app only while it drives the lyrics or its panel is open.
+function syncMusicPolling(){if(status.apple_music?.available&&(source===musicApp||$('music-mode').open))musicApp.start();else if(source!==musicApp)musicApp.clear();}
 function setNow(title,sub){$('now-title').textContent=title;$('now-playing').textContent=sub;$('cover-initials').textContent=initials(title);}
 
 /* ---------- Tabs, view mode, controls ---------- */
@@ -45,8 +87,9 @@ setView(['both','original','translation'].includes(store.get('lyric-view'))?stor
 
 function controls(){
   const busy=running||choosing||searching;
-  $('discover').disabled=busy||!status.azure_configured||!status.youtube_configured||!$('title').value.trim()||!$('artist').value.trim()||!languages[$('language').value];
-  $('prepare').disabled=busy||!selectedLyrics||!track||!languages[$('language').value];
+  $('discover').disabled=busy||!modelInfo(chosenModel())?.available||!status.youtube_configured||!$('title').value.trim()||!$('artist').value.trim()||!languages[$('language').value];
+  $('music-translate').disabled=busy||!modelInfo(chosenModel())?.available||!musicApp.track||!languages[$('language').value];
+  $('prepare').disabled=busy||!modelInfo(chosenModel())?.available||!selectedLyrics||!track||!languages[$('language').value];
   $('transcribe').disabled=busy||!local.track||source!==local||!$('title').value.trim()||!$('artist').value.trim()||!languages[$('language').value];
   $('search-button').disabled=!local.track||source!==local||busy||!$('title').value.trim()||!$('artist').value.trim();
   $('audio-file').disabled=busy;
@@ -55,10 +98,15 @@ function controls(){
   $('play').disabled=$('position').disabled=!source.track||choosing;
   document.querySelector('.tabs').classList.toggle('running',running);
   for(const b of document.querySelectorAll('#results button,#library button'))b.disabled=busy;
+  if(local.track&&source===local&&!busy&&!track){
+    const missing=[!$('title').value.trim()&&'song title',!$('artist').value.trim()&&'artist'].filter(Boolean);
+    $('selection').textContent=missing.length?`Add the ${missing.join(' and ')} above to find matching lyrics.`:'Ready: find matching lyrics.';
+    $('artist').classList.toggle('needed',!$('artist').value.trim());$('title').classList.toggle('needed',!$('title').value.trim());
+  }else{$('artist').classList.remove('needed');$('title').classList.remove('needed');}
 }
 
 /* ---------- Playback → transport + lyric sync ---------- */
-const isLinked=state=>!!artifact?.music&&artifact.music.provider===state.provider&&(artifact.music.id===state.currentId||(artifact.music.alternates||[]).some(a=>a.id===state.currentId));
+const isLinked=state=>!!artifact?.music&&artifact.music.provider===state.provider&&(artifact.music.id===state.currentId||(artifact.music.alternates||[]).some(a=>a.id===state.currentId)||(state.provider==='apple_music'&&sameSong(artifact.music,state.track)));
 function updatePlayer(state){
   const play=$('play');play.classList.toggle('playing',state.playing);play.setAttribute('aria-label',state.playing?'Pause':'Play');
   const pos=$('position');pos.max=state.duration||1;
@@ -67,18 +115,24 @@ function updatePlayer(state){
   $('elapsed').textContent=time(state.seconds);$('remaining').textContent='-'+time((state.duration||0)-state.seconds);
   const linked=isLinked(state);
   syncLyrics(state,linked);
-  const following=state.provider==='youtube'?'Following the YouTube player':'Following your audio';
-  $('playback-note').textContent=state.loading?'Loading…':artifact&&!linked&&state.currentId?'This recording isn’t linked to the open translation':artifact&&!linked?(artifact.music?.provider==='local_audio'?'Choose the original audio file to sync':'Open this translation’s recording to sync'):linked&&artifact.timing==='timed'?following:artifact?.timing==='untimed'?'Untimed lyrics — read along at your pace':state.currentId?'Ready':'Choose a song to begin';
+  const following={youtube:'Following the YouTube player',apple_music:'Following the Music app'}[state.provider]||'Following your audio';
+  const musicHint=artifact?.music?.provider==='apple_music'?(status.apple_music?.available?`Play “${artifact.title}” in the Music app to sync`:'Made with the Music app on a Mac; link a YouTube video to play it here'):null;
+  $('playback-note').textContent=state.loading?'Loading…':artifact&&!linked&&musicHint?musicHint:artifact&&!linked&&state.currentId?'This recording isn’t linked to the open translation':artifact&&!linked?(artifact.music?.provider==='local_audio'?'Choose the original audio file to sync':'Open this translation’s recording to sync'):linked&&artifact.timing==='timed'?following:artifact?.timing==='untimed'?'Untimed lyrics — read along at your pace':state.currentId?'Ready':'Choose a song to begin';
   if(state.playing&&!ticking){ticking=true;requestAnimationFrame(tick);}
 }
 // While playing, sample the player every frame so the line progress bar moves smoothly.
 function tick(){const state=source.snapshot();if(!state.playing){ticking=false;updatePlayer(state);return;}updatePlayer(state);requestAnimationFrame(tick);}
 
 const following=()=>Date.now()-followPausedAt>FOLLOW_PAUSE_MS;
-function syncLyrics(state,linked){
+const lyricOffset=()=>Number(artifact?.offset)||0;
+function syncLyrics(raw,linked){
+  // Positive offset = lyrics appear later than the stored timestamps (per-song nudge).
+  const state={...raw,seconds:raw.seconds-lyricOffset()};
   const lines=artifact?.lines||[];
   const timed=linked&&artifact?.timing==='timed';
-  const id=timed?activeLineId(lines,state.seconds,artifact.music,state.currentId,state.provider):null;
+  // The Music app may report a different persistent ID for the same song (library vs. streamed).
+  const current=timed&&state.provider==='apple_music'?artifact.music.id:state.currentId;
+  const id=timed?activeLineId(lines,state.seconds,artifact.music,current,state.provider):null;
   let next=null;
   if(timed&&!id){const upcoming=lines.find(l=>l.start!=null&&l.start>state.seconds);if(upcoming&&upcoming.start-state.seconds>2)next=upcoming.id;}
   const resumed=following()&&syncLyrics.paused;syncLyrics.paused=!following();
@@ -104,7 +158,10 @@ $('resync').onclick=()=>{followPausedAt=0;syncLyrics.paused=false;const id=activ
 /* ---------- Stage views ---------- */
 function setHeading(title,artist,kicker='Lyric Agent'){$('song-title').textContent=title;$('song-artist').textContent=artist;$('kicker').textContent=kicker;}
 function stage(...children){document.querySelector('.stage').classList.remove('bare');const box=$('lyric-lines');rowsById=new Map();activeId=nextId=undefined;box.classList.add('is-empty');box.classList.remove('untimed');box.replaceChildren(...children);$('resync').hidden=true;}
+const DEFAULT_PROVENANCE='Lyrics from LRCLIB · translations saved locally · audio never downloaded.';
 function welcome(){
+  $('offset').hidden=true;$('link-video').hidden=true;$('link-form').hidden=true;
+  $('provenance').textContent=DEFAULT_PROVENANCE;
   root.style.setProperty('--h1',258);root.style.setProperty('--h2',316);root.style.setProperty('--h3',196);
   setHeading('Every line, understood.','Translations that move with the music.');$('timing-status').hidden=true;
   const box=element('div',null,'welcome');const h=element('h2','Name a song.\nRead it as it’s sung.');h.style.whiteSpace='pre-line';
@@ -116,7 +173,7 @@ function welcome(){
 function notice(title,text){const box=element('div',null,'notice');box.append(element('h2',title),element('p',text));stage(box);}
 function progressView(title,artist,target){
   theme(title+'\u0000'+artist);setHeading(title,artist,`Translating into ${target}`);$('timing-status').hidden=true;
-  const box=element('div',null,'agent-progress');box.append(element('div',null,'spinner'),Object.assign(element('h2','Starting the agent…'),{id:'progress-step'}),element('p','You can start listening as soon as a recording is chosen.','sub'),Object.assign(element('ol'),{id:'progress-steps'}));
+  const box=element('div',null,'agent-progress');box.append(element('div',null,'spinner'),Object.assign(element('h2','Starting the agent…'),{id:'progress-step'}),element('p',`${modelInfo(chosenModel())?.label||'The agent'} is working. You can start listening as soon as a recording is chosen.`,'sub'),Object.assign(element('ol'),{id:'progress-steps'}));
   stage(box);
 }
 function renderLyrics(data){
@@ -140,14 +197,14 @@ function renderLyrics(data){
 }
 async function seekToLine(line){
   const state=source.snapshot();if(!isLinked(state)){message('Load this translation’s recording first.','info');return;}
-  followPausedAt=0;source.seek(line.start);
+  followPausedAt=0;source.seek(Math.max(0,line.start+lyricOffset()));
   if(!state.playing){try{await source.toggle();}catch(e){message(e.message);}}
 }
 const timingSource=data=>data.timing_source||(data.timing==='timed'?'lrclib':'none');
 function provenance(data){
   const heard=data.transcription?`Whisper ${data.transcription.model} (${data.transcription.language}) on this computer`:'';
   const lyrics=data.source.provider==='fixture'?'Original sample':data.source.provider==='transcript'?`Lyrics heard by ${heard}`:`LRCLIB #${data.source.id}`;
-  const music=data.music?.provider==='youtube'?'YouTube embed':data.music?.provider==='local_audio'?'your audio file':'no playback link';
+  const music={youtube:'YouTube embed',local_audio:'your audio file',apple_music:'the Music app'}[data.music?.provider]||'no playback link';
   return `${lyrics} · ${data.model} · ${music}. ${data.timing_note||''}`;
 }
 function showArtifact(data){
@@ -155,6 +212,8 @@ function showArtifact(data){
   setHeading(data.title,data.artist,`${data.target}${data.album?' · '+data.album:''}`);
   const [label,detail]=TIMING[timingSource(data)]||TIMING.none;const pill=$('timing-status');pill.hidden=false;pill.textContent=label;pill.title=data.timing_note||detail;pill.dataset.source=timingSource(data);
   renderLyrics(data);$('provenance').textContent=provenance(data);
+  renderOffset();$('link-video').hidden=false;$('link-form').hidden=true;
+  $('link-video').textContent=data.music?.provider==='youtube'?'Use another YouTube video':'Link YouTube video';
   for(const b of document.querySelectorAll('#library .saved'))b.classList.toggle('current',b.dataset.id===data.id);
   updatePlayer(source.snapshot());
 }
@@ -185,9 +244,13 @@ async function checkPlayable(video){
 async function report(jobId,videoId,verdict){try{await api(`/api/jobs/${jobId}/playback`,{video_id:videoId,...verdict});}catch{}}
 async function probeMany(videos,jobId){
   await probing;useSource(youtube);$('cover').hidden=true;controls();
+  let playable=0;
   for(const [i,video] of videos.entries()){
+    // Enough confirmed options: report the rest as unchecked instead of probing them all.
+    if(playable>=6&&!verdicts.has(video.id)){await report(jobId,video.id,{playable:null,code:null});continue;}
     setNow('Checking which videos play here…',`${i+1} of ${videos.length} · ${video.channel}`);
-    await report(jobId,video.id,await checkPlayable(video));
+    const verdict=await checkPlayable(video);if(verdict.playable)playable++;
+    await report(jobId,video.id,verdict);
   }
   youtube.clear();$('cover').hidden=false;setNow('Choosing a recording…','Only videos that play here are offered to the agent');controls();
 }
@@ -202,11 +265,17 @@ async function probeVideo(music,jobId){
 async function openArtifact(data){
   showArtifact(data);
   if(data.music?.provider==='youtube')await playVideo(data.music);
+  else if(data.music?.provider==='apple_music'){
+    if(status.apple_music?.available){youtube.clear();$('cover').hidden=false;useSource(musicApp);setNow(data.title,`${data.artist} · Music app`);}
+    else message('This translation was made with the Music app on a Mac. Link a YouTube video (button above the lyrics) to play it here.','info');
+  }
   else if(data.music?.provider==='local_audio'&&data.music.id!==local.track?.id){showTab('song');$('local-mode').open=true;message('Choose the original audio file to sync this translation.','info');}
 }
 
 /* ---------- Agent jobs ---------- */
+const fmtArg=v=>v===null?'null':typeof v==='string'?`“${v}”`:String(v);
 function eventText(e){
+  if(e.kind==='tool')return `→ ${e.message}(${Object.entries(e.args||{}).map(([k,v])=>`${k}: ${fmtArg(v)}`).join(', ')})`;
   if(e.kind==='model')return e.message.replace('Model turn','Thinking · turn');
   if(e.kind==='tool_result')return `${STEP[e.tool]||e.tool} — ${e.message}`;
   if(e.kind==='selection')return `Chose ${e.message}`;
@@ -217,8 +286,8 @@ function eventText(e){
 }
 function renderEvents(events){
   const lastProgress=events.findLastIndex(e=>e.kind==='progress');
-  const shown=events.filter((e,i)=>e.kind!=='tool'&&(e.kind!=='progress'||i===lastProgress));
-  $('events').replaceChildren(...shown.map(e=>element('li',eventText(e),e.ok===false?'error':e.kind==='selection'?'selection':e.kind==='complete'||e.kind==='stopped'?'done':e.kind==='tool_result'?'ok':'')));
+  const shown=events.filter((e,i)=>e.kind!=='progress'||i===lastProgress);
+  $('events').replaceChildren(...shown.map(e=>element('li',eventText(e),e.ok===false?'error':e.kind==='selection'?'selection':e.kind==='complete'||e.kind==='stopped'?'done':e.kind==='tool'?'call':e.kind==='tool_result'?'ok':'')));
   $('events').scrollTop=$('events').scrollHeight;
   const list=$('progress-steps');if(!list)return;
   const steps=[];
@@ -246,15 +315,15 @@ async function runJob(start,onEvent){
     $('run-state').textContent={complete:'Saved',needs_input:'Needs a new song'}[job.status]||'Failed';
     if(job.status==='complete'){await openArtifact(job.artifact);await library();}
     else if(job.status==='needs_input'){youtube.clear();useSource(local);$('cover').hidden=false;setNow('Nothing playing','Try another song');notice('Let’s try a different song',job.error);showTab('song');$('title').focus();$('title').select();}
-    else{notice('The agent couldn’t finish',job.error||'Unknown error.');showTab('activity');}
-  }catch(e){$('run-state').textContent='Not completed';notice('Something went wrong',e.message);}
-  finally{running=false;controls();}
+    else{notice(/YouTube's daily search quota/.test(job.error||'')?'YouTube’s search limit is reached':'The agent couldn’t finish',job.error||'Unknown error.');showTab('activity');}
+  }catch(e){$('run-state').textContent='Not completed';notice(/YouTube's daily search quota/.test(e.message)?'YouTube’s search limit is reached':'Something went wrong',e.message);}
+  finally{running=false;refreshStatus().catch(()=>{}).finally(controls);}
 }
 $('song-form').onsubmit=async e=>{
   e.preventDefault();if(running||choosing||searching)return;
   const title=$('title').value.trim(),artist=$('artist').value.trim(),target=$('language').value;
   artifact=null;progressView(title,artist,target);
-  await runJob(()=>api('/api/discover',{title,artist,target}),(event,jobId)=>{
+  await runJob(()=>api('/api/discover',{title,artist,target,model:chosenModel()}),(event,jobId)=>{
     if(event.kind==='probe'&&event.videos)probing=probeMany(event.videos,jobId);
     if(event.kind!=='selection'||!event.music)return;
     if(event.verify)probeVideo(event.music,jobId);else playVideo(event.music);
@@ -270,7 +339,15 @@ $('audio-file').onchange=async()=>{
     const audioTrack=await local.select(file);localFile=file;const name=file.name.replace(/\.[^.]+$/,'');
     $('file-state').textContent=`${file.name} · ${time(audioTrack.duration)} · ready`;setNow(name,'Your audio file');
     if(saved?.music?.provider==='local_audio'&&saved.music.id===audioTrack.id){track={...audioTrack,title:saved.title,artist:saved.artist};$('title').value=saved.title;$('artist').value=saved.artist;showArtifact(saved);$('selection').textContent='Original audio matched. Press play to follow along.';}
-    else{artifact=null;$('title').value=name;$('artist').value='';theme(name);setHeading(name,'Your audio file','Ready');$('timing-status').hidden=true;notice('Your audio is ready.','Check the title, add the artist, then find matching lyrics in the panel on the left.');$('selection').textContent='Enter the song title and artist above, then find lyrics.';}
+    else{
+      // Pre-fill from embedded MP3 tags, else from "Artist - Title (Official Audio)" filenames.
+      const info=await songInfo(file);
+      artifact=null;$('title').value=info.title||name;$('artist').value=info.artist;
+      theme($('title').value);setHeading($('title').value,info.artist||'Your audio file','Ready');$('timing-status').hidden=true;
+      const from=info.source==='tags'?'from the file’s tags':'from the filename';
+      notice('Your audio is ready.',info.artist?`Title and artist were filled in ${from}; check them, then find matching lyrics in the panel on the left.`:'Add the artist (and check the title) in the panel on the left, then find matching lyrics.');
+      if(!info.artist)$('artist').focus();
+    }
   }catch(e){artifact=null;welcome();$('file-state').textContent='Audio could not be loaded.';setNow('Nothing playing','Name a song to begin');message(e.message);}
   finally{choosing=false;controls();}
 };
@@ -279,11 +356,25 @@ $('language').onchange=controls;
 $('search-button').onclick=async()=>{
   if(!local.track||running||choosing||searching)return;
   track={...local.track,title:$('title').value.trim(),artist:$('artist').value.trim()};selectedLyrics=null;searching=true;message();controls();$('results').replaceChildren(element('p','Finding matching lyrics…','hint'));
-  try{const {results}=await api('/api/lyrics',{track});$('results').replaceChildren();const matches=results.filter(r=>!r.instrumental&&r.has_lyrics!==false);
+  try{const {results}=await api('/api/lyrics',{track});$('results').replaceChildren();
+    const groups=groupLyricResults(results,canListen());
     $('transcribe').hidden=!canListen();
-    if(!matches.length){$('results').append(element('p',canListen()?'No lyrics found in the catalog. The agent can transcribe them from your audio instead.':'No usable lyrics found. Try a shorter title or the main artist credit.','hint'));$('selection').textContent='No lyrics returned by the provider.';return;}
-    $('results').append(element('p',canListen()?'Choose the correct recording. Lyrics without matching timestamps will be timed by listening to your file on this computer.':'Choose the correct recording. Close matches stay synced; others can be translated for reading.','hint'));
-    for(const item of matches){const synced=item.compatible&&item.has_timestamps;const b=element('button',`${item.trackName} · ${item.albumName||'Unknown album'}`,'result');b.type='button';b.append(element('small',`${item.artistName} · ${time(item.duration)} · ${synced?'Synced match':canListen()?'Will auto-sync':'Reading only'}`));if(!item.compatible)b.append(element('small',item.reasons.join(' · ')));b.onclick=()=>{selectedLyrics=item;for(const other of $('results').querySelectorAll('button'))other.classList.remove('selected');b.classList.add('selected');$('selection').textContent=(item.compatible?'Ready to translate: ':'Reading only (no sync): ')+item.trackName;controls();};$('results').append(b);}
+    if(!groups.length){$('results').append(element('p',canListen()?'No lyrics found in the catalog. The agent can transcribe them from your audio instead.':'No usable lyrics found. Try a shorter title or the main artist credit.','hint'));$('selection').textContent='No lyrics returned by the provider.';return;}
+    $('results').append(element('p','Choose the recording that matches your song. Synced results come first.','hint'));
+    for(const group of groups){
+      const section=element('section',null,`result-group ${group.key}`);
+      const head=element('div',null,'result-head');head.append(element('span',group.title),element('span',String(group.items.length),'count'));
+      section.append(head,element('p',group.note,'hint'));
+      for(const item of group.items){
+        const b=element('button',null,'result');b.type='button';
+        const top=element('span',null,'result-top');top.append(element('strong',`${item.trackName} · ${item.albumName||'Unknown album'}`),element('span',group.label,`badge ${group.key}`));
+        b.append(top,element('small',`${item.artistName} · ${time(item.duration)}${item.line_count?` · ${item.line_count} lines`:''}`));
+        if(!item.compatible&&item.reasons?.length)b.append(element('small',item.reasons.join(' · ')));
+        b.onclick=()=>{selectedLyrics=item;for(const other of $('results').querySelectorAll('.result'))other.classList.remove('selected');b.classList.add('selected');$('selection').textContent=selectionMessage(item,canListen());controls();};
+        section.append(b);
+      }
+      $('results').append(section);
+    }
     $('selection').textContent='Confirm the matching lyric recording above.';
   }catch(error){$('results').replaceChildren();message(error.message);}finally{searching=false;controls();}
 };
@@ -297,13 +388,29 @@ $('prepare').onclick=async()=>{
   if(!track||!selectedLyrics||running)return;
   progressView(track.title,track.artist,$('language').value);
   const needsListening=!(selectedLyrics.compatible&&selectedLyrics.has_timestamps);
-  await runJob(async()=>{if(needsListening)await shareAudio();return api('/api/prepare',{record_id:selectedLyrics.id,target:$('language').value,track,allow_mismatch:!selectedLyrics.compatible});});
+  await runJob(async()=>{if(needsListening)await shareAudio();return api('/api/prepare',{record_id:selectedLyrics.id,target:$('language').value,track,allow_mismatch:!selectedLyrics.compatible,model:chosenModel()});});
 };
 $('transcribe').onclick=async()=>{
   if(!local.track||running)return;
   track={...local.track,title:$('title').value.trim(),artist:$('artist').value.trim()};
   progressView(track.title,track.artist,$('language').value);
-  await runJob(async()=>{await shareAudio();return api('/api/prepare',{record_id:null,target:$('language').value,track});});
+  await runJob(async()=>{await shareAudio();return api('/api/prepare',{record_id:null,target:$('language').value,track,model:chosenModel()});});
+};
+
+/* ---------- Music app (macOS) ---------- */
+function renderMusicPanel(){
+  const now=musicApp.now,t=musicApp.track,box=$('music-now');
+  box.dataset.state=musicApp.error?'error':now?.state||'';
+  $('music-state').textContent=musicApp.error?musicApp.error:!now?'Checking the Music app…':!now.running?'The Music app isn’t open. Open it and play a song.'
+    :!t?'Nothing is playing in the Music app.':`${now.state==='playing'?'Playing':'Paused'}: “${t.title}” — ${t.artist} · ${time(t.duration)}`;
+  controls();
+}
+$('music-mode').addEventListener('toggle',()=>{syncMusicPolling();renderMusicPanel();});
+$('music-translate').onclick=async()=>{
+  const t=musicApp.track;if(!t||running)return;
+  artifact=null;progressView(t.title,t.artist,$('language').value);
+  youtube.clear();$('cover').hidden=false;useSource(musicApp);setNow(t.title,`${t.artist} · Music app`);
+  await runJob(()=>api('/api/music/translate',{target:$('language').value,model:chosenModel()}));
 };
 
 /* ---------- Transport ---------- */
@@ -348,7 +455,7 @@ async function openExplain(line,lookup=false){
   $('explain-sources').replaceChildren();$('explain-badge').hidden=true;$('explain-lookup').hidden=true;
   renderExplainTrace([]);
   try{
-    const res=await api('/api/explain',{artifact_id:artifact.id,line_id:line.id,lookup});
+    const res=await api('/api/explain',{artifact_id:artifact.id,line_id:line.id,lookup,model:chosenModel()});
     let data=res.explanation;
     if(!data){const job=await watchJob(res.job_id,()=>{},events=>{if(run===explainRun)renderExplainTrace(events);});if(job.status!=='complete')throw Error(job.error||'The explanation failed.');data=job.artifact;}
     if(run===explainRun)renderExplanation(data);
@@ -358,6 +465,39 @@ $('explain-close').onclick=closeExplain;
 $('explain-lookup').onclick=()=>{const id=$('explain').dataset.line;const line=artifact?.lines.find(l=>l.id===id);if(line)openExplain(line,true);};
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('explain').hidden)closeExplain();});
 
+/* ---------- Sync nudge and YouTube linking ---------- */
+function renderOffset(){
+  const show=!!artifact&&artifact.timing==='timed';$('offset').hidden=!show;
+  const o=lyricOffset();$('offset-value').textContent=`Sync ${o>0?'+':''}${o.toFixed(o%1?2:1)} s`;
+  $('offset-value').classList.toggle('changed',o!==0);
+}
+function nudge(delta){
+  if(!artifact||artifact.timing!=='timed')return;
+  artifact.offset=Math.max(-30,Math.min(30,Math.round((lyricOffset()+delta)*100)/100));
+  renderOffset();activeId=nextId=undefined;updatePlayer(source.snapshot());
+  const id=artifact.id,value=artifact.offset;clearTimeout(nudge.timer);
+  nudge.timer=setTimeout(()=>api(`/api/library/${id}/offset`,{offset:value}).catch(e=>message(e.message)),600);
+}
+$('offset-earlier').onclick=e=>nudge(e.shiftKey?-1:-0.25);
+$('offset-later').onclick=e=>nudge(e.shiftKey?1:0.25);
+$('offset-value').ondblclick=()=>nudge(-lyricOffset());
+document.addEventListener('keydown',e=>{
+  if(e.metaKey||e.ctrlKey||e.altKey||e.target.closest('input,select,textarea,[contenteditable]'))return;
+  if(e.key==='[')nudge(-0.25);else if(e.key===']')nudge(0.25);
+});
+$('link-video').onclick=()=>{$('link-form').hidden=false;$('link-url').value='';$('link-url').focus();};
+$('link-cancel').onclick=()=>{$('link-form').hidden=true;};
+$('link-form').onsubmit=async e=>{
+  e.preventDefault();if(!artifact)return;
+  const button=$('link-form').querySelector('button[type=submit]');button.disabled=true;
+  try{
+    const {artifact:linked}=await api(`/api/library/${artifact.id}/link`,{url:$('link-url').value.trim()});
+    $('link-form').hidden=true;await library();await openArtifact(linked);
+    message(`Linked “${linked.music.title}”. The original stays in your library.`,'info');
+  }catch(err){message(err.message);}
+  finally{button.disabled=false;}
+};
+
 /* ---------- Library and startup ---------- */
 async function library(){
   const {artifacts}=await api('/api/library');$('library').replaceChildren();
@@ -365,31 +505,68 @@ async function library(){
   for(const item of artifacts){
     const b=element('button',null,'saved');b.type='button';b.dataset.id=item.id;
     const tile=element('span',initials(item.title),'tile');const [h1,h2]=hues(item.title+'\u0000'+item.artist);tile.style.background=`linear-gradient(135deg,hsl(${h1} 75% 55%),hsl(${h2} 70% 42%))`;
-    const where=item.playback==='youtube'?'YouTube':item.playback==='local_audio'?'Your audio':'No audio link';
+    const where={youtube:'YouTube',local_audio:'Your audio',apple_music:'Music app'}[item.playback]||'No audio link';
     const timingLabel={aligned:' · auto-synced',transcribed:' · transcribed',none:' · unsynced'}[item.timing_source||(item.timing==='timed'?'lrclib':'none')]||'';
-    b.append(tile,element('strong',item.title),element('small',`${item.artist} · ${item.target} · ${where}${timingLabel}`));
+    b.append(tile,element('strong',item.title),element('small',`${item.artist} · ${item.target} · ${where}${timingLabel}${item.model?.startsWith('ollama/')?' · '+modelLabel(item.model):''}`));
     b.classList.toggle('current',item.id===artifact?.id);
     b.onclick=async()=>{try{message();await openArtifact(await api('/api/library/'+item.id));}catch(e){message(e.message);}};
-    $('library').append(b);
+    const row=element('div',null,'saved-row');row.dataset.id=item.id;
+    const remove=element('button','×','remove');remove.type='button';remove.title='Remove from library';remove.setAttribute('aria-label',`Remove ${item.title} (${item.target}) from library`);
+    remove.onclick=()=>confirmRemove(remove,item);
+    row.append(b,remove);$('library').append(row);
   }
+  controls();
+}
+// Two clicks to delete: the first arms the button for a few seconds, the second removes.
+function confirmRemove(button,item){
+  if(!button.classList.contains('confirm')){
+    button.classList.add('confirm');button.textContent='Remove?';button.setAttribute('aria-label',`Confirm removing ${item.title}`);
+    clearTimeout(button.timer);button.timer=setTimeout(()=>{button.classList.remove('confirm');button.textContent='×';},4000);
+    return;
+  }
+  clearTimeout(button.timer);removeFromLibrary(item);
+}
+async function removeFromLibrary(item){
+  try{
+    await api(`/api/library/${item.id}/delete`,{});
+    if(artifact?.id===item.id){
+      closeExplain();youtube.clear();musicApp.clear();useSource(local);$('cover').hidden=false;
+      setNow('Nothing playing','Name a song to begin');$('cover-initials').textContent='♪';
+      artifact=null;welcome();updatePlayer(source.snapshot());
+    }
+    message(`Removed “${item.title}” (${item.target}) from your library.`,'info');
+    await library();
+  }catch(e){message(e.message);}
+}
+// Status chips, YouTube quota and model availability; re-run after failed jobs.
+async function refreshStatus(){
+  status=await api('/api/status');
+  const chip=(id,ok,title)=>{$(id).classList.toggle('ok',ok);$(id).classList.toggle('off',!ok);$(id).title=title;};
+  const localModel=modelInfo('local');
+  if(localModel){$('local-chip').replaceChildren(element('i'),localModel.label);chip('local-chip',localModel.available,localModel.available?`${localModel.label} on ${localModel.where}`:`Start Ollama and pull ${localModel.name.replace('ollama/','')}`);}else $('local-chip').hidden=true;
+  chip('azure-chip',status.azure_configured,status.azure_configured?`Azure model: ${status.model}`:'Azure is not configured in .env');
+  const quota=status.youtube_quota||{};
+  chip('youtube-chip',status.youtube_configured&&!quota.exhausted,!status.youtube_configured?'Add YOUTUBE_API_KEY to .env':quota.exhausted?quota.message+' Artist-channel lookups still work.':'YouTube search ready');
+  const tx=status.transcription||{};
+  chip('whisper-chip',!!tx.available,tx.available?`On-device speech recognition: ${tx.model}${tx.youtube_audio?' · can listen to YouTube songs':' · YouTube listening off'}`:'Install requirements-audio.txt to enable on-device transcription');
+  $('music-mode').hidden=!status.apple_music?.available;
+  $('discover-note').textContent=!status.youtube_configured?'Add a free YOUTUBE_API_KEY to .env and restart to let the agent find songs. You can still use your own audio file below.'
+    :quota.exhausted?'YouTube’s search limit is reached for now, so the agent will only look on the artist’s official YouTube channel (that needs no search quota). Saved songs and your own audio still work.'
+    :tx.available&&tx.youtube_audio?'The agent finds the lyrics and a matching recording, then translates. If the lyrics are unsynced or missing, it listens to the song on this computer to time or transcribe them.'
+    :'The agent finds the lyrics and a recording whose length matches them, then translates the whole song. Nothing is downloaded.';
+  $('discover-note').classList.toggle('warn',!!quota.exhausted);
   controls();
 }
 async function init(){
   welcome();
   try{
-    status=await api('/api/status');
-    $('azure-chip').classList.add(status.azure_configured?'ok':'off');$('azure-chip').title=status.azure_configured?`Azure model: ${status.model}`:'Azure is not configured in .env';
-    $('youtube-chip').classList.add(status.youtube_configured?'ok':'off');$('youtube-chip').title=status.youtube_configured?'YouTube search ready':'Add YOUTUBE_API_KEY to .env';
-    const tx=status.transcription||{};
-    $('whisper-chip').classList.add(tx.available?'ok':'off');$('whisper-chip').title=tx.available?`On-device speech recognition: ${tx.model}${tx.youtube_audio?' · can listen to YouTube songs':' · YouTube listening off'}`:'Install requirements-audio.txt to enable on-device transcription';
-    if(tx.available&&tx.youtube_audio&&status.youtube_configured)$('discover-note').textContent='The agent finds the lyrics and a matching recording, then translates. If the lyrics are unsynced or missing, it listens to the song on this computer to time or transcribe them.';
-    if(!status.youtube_configured)$('discover-note').textContent='Add a free YOUTUBE_API_KEY to .env and restart to let the agent find songs. You can still use your own audio file below.';
-    languages=status.languages;$('language').replaceChildren(...Object.keys(languages).map(name=>{const o=element('option',name);o.value=name;return o;}));
-    const saved=store.get('lyric-language');$('language').value=languages[saved]?saved:'Spanish';
+    await refreshStatus();
+    languages=status.languages;
+    renderModels();  // also renders the languages the chosen model supports
     $('language').addEventListener('change',()=>store.set('lyric-language',$('language').value));
     await library();
   }catch(e){message(e.message);}
   finally{controls();}
 }
-window.addEventListener('beforeunload',()=>{local.clear();youtube.clear();});
+window.addEventListener('beforeunload',()=>{local.clear();youtube.clear();musicApp.clear();});
 init();

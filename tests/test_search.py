@@ -16,6 +16,12 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(queries[2],{'track_name':['Song']})
         self.assertEqual(sleep.call_count,2)
 
+    @patch('lyric_agent.providers.request_json', return_value=[ROW | {'id': 2, 'syncedLyrics': '[04:20.73] ', 'plainLyrics': None}, ROW])
+    def test_empty_entries_are_not_reported_as_synced_lyrics(self, request):
+        empty, real = LrcLib().search('Song', 'Singer')
+        self.assertEqual((empty['has_lyrics'], empty['has_timestamps'], empty['line_count']), (False, False, 0))
+        self.assertEqual((real['has_lyrics'], real['has_timestamps'], real['line_count']), (True, True, 1))
+
     @patch('lyric_agent.providers.request_json', return_value=[ROW])
     def test_structured_results_do_not_trigger_extra_requests(self, request):
         self.assertEqual(len(LrcLib().search('Song','Singer')),1)

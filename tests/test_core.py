@@ -61,7 +61,10 @@ class ScriptedModel:
     def __init__(self, steps): self.steps=iter(steps);self.messages=[]
     def complete(self,messages,tools):
         self.messages=copy.deepcopy(messages)
-        name,args=next(self.steps)
+        step=next(self.steps)
+        if isinstance(step,str):  # a plain-text reply with no tool call
+            return {'role':'assistant','content':step}, {'total_tokens':5}
+        name,args=step
         return {'role':'assistant','content':None,'tool_calls':[{'id':str(len(messages)),'type':'function','function':{'name':name,'arguments':json.dumps(args)}}]}, {'total_tokens':10}
 
 
@@ -92,6 +95,40 @@ class AgentTests(unittest.TestCase):
                 Agent(ScriptedModel([('shell',{'command':'anything'})]*12),FakeLyrics(),store,events.append).run(1,'Spanish')
             self.assertEqual(store.list(),[])
             self.assertTrue(any(e.get('message')=='Unknown tool.' for e in events))
+
+    def test_save_reuses_the_validated_translation_and_lyrics_are_sent_once(self):
+        steps=[('save_translation',{}),('fetch_lyrics',{}),('validate_lyrics',{}),
+               ('validate_translation',{'translations':DEMO_TRANSLATIONS}),('save_translation',{})]
+        with tempfile.TemporaryDirectory() as temp:
+            store=Store(Path(temp)/'test.sqlite');events=[];model=ScriptedModel(steps)
+            result=Agent(model,FakeLyrics(),store,events.append).run(1,'Spanish')
+        self.assertEqual([l['translation'] for l in result['lines']],[t['translation'] for t in DEMO_TRANSLATIONS])
+        self.assertEqual(events[2]['message'],'Validate the source lyrics first.')  # save before anything else
+        tool_results=[json.loads(m['content']) for m in model.messages if m['role']=='tool']
+        fetched,validated=tool_results[1],tool_results[2]
+        self.assertNotIn('syncedLyrics',fetched)
+        self.assertNotIn('plainLyrics',fetched)
+        self.assertEqual(validated['lines'][0],{'id':'L001','text':'The morning rests against my window'})
+        self.assertNotIn(' ',next(m['content'] for m in model.messages if m['role']=='tool' and 'line_count' in m['content']).split('"text"')[0])
+
+    def test_validated_translation_is_saved_when_the_model_stops_without_saving(self):
+        steps=[('fetch_lyrics',{}),('validate_lyrics',{}),('validate_translation',{'translations':DEMO_TRANSLATIONS}),
+               'The translation has been successfully validated and saved.']
+        with tempfile.TemporaryDirectory() as temp:
+            store=Store(Path(temp)/'test.sqlite');events=[]
+            result=Agent(ScriptedModel(steps),FakeLyrics(),store,events.append).run(1,'Spanish')
+            self.assertEqual(len(store.list()),1)
+        self.assertEqual(result['lines'][0]['translation'],DEMO_TRANSLATIONS[0]['translation'])
+        self.assertTrue(any('without calling save_translation' in e['message'] for e in events))
+
+    def test_early_stop_reminder_names_the_next_tool(self):
+        steps=[('fetch_lyrics',{}),('validate_lyrics',{}),'Here is the translation: ...','Done.']
+        with tempfile.TemporaryDirectory() as temp:
+            model=ScriptedModel(steps)
+            with self.assertRaisesRegex(ValueError,'Agent stopped without saving'):
+                Agent(model,FakeLyrics(),Store(Path(temp)/'test.sqlite')).run(1,'Spanish')
+        reminder=model.messages[-1]['content']
+        self.assertIn('validate_translation with one translation for every line ID from L001 to L004',reminder)
 
     @patch.dict('os.environ',{'AZURE_OPENAI_ENDPOINT':'https://example.openai.azure.com','AZURE_OPENAI_API_KEY':'test-only','AZURE_OPENAI_DEPLOYMENT':'my-luna'})
     @patch('lyric_agent.providers.request_json')

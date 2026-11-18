@@ -1,14 +1,17 @@
 """Loopback-only prototype server using Python's standard library."""
 import json
 import os
+import re
 import threading
+import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from .core import Store
-from .providers import AzureModel, LrcLib, ProviderError, Wikipedia, YouTube
+from .providers import AzureModel, LrcLib, OllamaModel, ProviderError, Wikidata, Wikipedia, YouTube
+from .music_app import MusicApp, MusicAppError
 from .explain import Explainer, cache_key as explanation_key
 from .agent import Agent, NeedsUserInput, PlaybackGate
 from .matching import match_record
@@ -34,7 +37,35 @@ load_env()
 STORE = Store(os.getenv('LYRIC_AGENT_DB') or ROOT / 'data' / 'lyrics.sqlite3')
 LYRICS = LrcLib()
 MODEL = AzureModel()
-VIDEOS = YouTube()
+LOCAL = OllamaModel(os.getenv('LOCAL_MODEL', 'gemma4:12b'), os.getenv('LOCAL_MODEL_LABEL', 'Gemma 4 12B'))
+MODELS = {'azure': MODEL, 'local': LOCAL}
+
+
+def pick_model(body):
+    """Which LLM runs this request: 'azure' (GPT-6 Luna) or 'local' (open-weight via Ollama)."""
+    choice = body.get('model', 'azure')
+    if choice not in MODELS:
+        raise ValueError('Choose model "azure" or "local".')
+    model = MODELS[choice]
+    if not model.configured:
+        hint = ('Add endpoint, deployment name, and key to .env, then restart.' if choice == 'azure' else
+                f'Start Ollama and run: ollama pull {LOCAL.tag}')
+        raise Unavailable(f'{model.label} is not available. {hint}')
+    return model
+
+
+def check_language(model, target):
+    if target not in model.languages:
+        raise ValueError(f'{model.label} does not support {target}. Choose another language or switch to '
+                         f'{MODEL.label}.')
+
+
+class Unavailable(Exception):
+    pass
+# Searches are cached (each costs daily YouTube quota); Wikidata names artists' official channels,
+# whose uploads can be listed without search quota.
+VIDEOS = YouTube(cache=STORE, artists=Wikidata(cache=STORE))
+MUSIC = MusicApp()  # macOS Music app (the user's own Apple Music playback); unavailable elsewhere
 WIKI = Wikipedia()
 UPLOADS = UploadCache()
 LISTENER = Listener(Transcriber(ROOT / 'data' / 'transcripts'), UPLOADS, YouTubeAudio())
@@ -76,6 +107,8 @@ def start_job(task):
             with LOCK:
                 JOBS[job_id].update(status='failed', error=str(exc))
         except Exception:
+            # Log type and stack (code locations only) so failures can be diagnosed; no request data.
+            traceback.print_exc(limit=8)
             with LOCK:
                 JOBS[job_id].update(status='failed', error='Unexpected processing error. Check the selected recording and retry.')
     POOL.submit(work)
@@ -89,6 +122,9 @@ class Handler(BaseHTTPRequestHandler):
     STATIC = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'),
               '/music-player.mjs': ('music-player.mjs', 'text/javascript'),
               '/youtube-player.mjs': ('youtube-player.mjs', 'text/javascript'),
+              '/tags.mjs': ('tags.mjs', 'text/javascript'),
+              '/results.mjs': ('results.mjs', 'text/javascript'),
+              '/music-app-player.mjs': ('music-app-player.mjs', 'text/javascript'),
               '/style.css': ('style.css', 'text/css')}
 
     def respond(self, status, body, mime='application/json'):
@@ -122,10 +158,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, (ROOT / 'static' / filename).read_bytes(), mime)
             if route == '/api/status':
                 return self.respond(200, {'azure_configured': MODEL.configured, 'model': MODEL.name or 'GPT-6 Luna deployment not configured',
-                                          'youtube_configured': VIDEOS.configured, 'playback': ['youtube', 'local_audio'],
+                                          'models': [{'id': key, 'label': m.label, 'name': m.name, 'where': m.where,
+                                                      'available': m.configured, 'languages': m.languages}
+                                                     for key, m in MODELS.items()],
+                                          'youtube_configured': VIDEOS.configured,
+                                          'playback': ['youtube', 'local_audio'] + (['apple_music'] if MUSIC.available else []),
+                                          'apple_music': {'available': MUSIC.available},
+                                          'youtube_quota': VIDEOS.quota() | ({'message': VIDEOS.quota_message()}
+                                                                             if VIDEOS.quota()['exhausted'] else {}),
                                           'transcription': {'available': LISTENER.available, 'model': LISTENER.model,
                                                             'youtube_audio': LISTENER.youtube.enabled},
                                           'languages': LANGUAGES, 'lyrics_provider': 'LRCLIB'})
+            if route == '/api/music/now':
+                if not MUSIC.available:
+                    return self.respond(503, {'error': 'Following the Music app needs macOS with the Music app.'})
+                return self.respond(200, MUSIC.now())
             if route == '/api/library':
                 return self.respond(200, {'artifacts': STORE.list()})
             if route.startswith('/api/library/'):
@@ -140,6 +187,8 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(400, {'error': str(exc)})
         except ProviderError as exc:
             self.respond(502, {'error': str(exc)})
+        except MusicAppError as exc:
+            self.respond(409, {'error': str(exc)})
 
     def do_POST(self):
         if not self.allowed() or self.headers.get('X-Lyric-Agent') != '1':
@@ -164,65 +213,120 @@ class Handler(BaseHTTPRequestHandler):
                     return self.respond(404, {'error': 'No running job to report to.'})
                 gate.report(video_id, playable, code)
                 return self.respond(200, {'recorded': True})
+            if self.path.startswith('/api/library/') and self.path.endswith('/link'):
+                artifact_id = self.path.split('/')[3]
+                if not re.fullmatch(r'[a-f0-9]{24}', artifact_id):
+                    raise ValueError('Invalid translation id.')
+                artifact = STORE.get(artifact_id)
+                if artifact is None:
+                    return self.respond(404, {'error': 'That translation is not in your library.'})
+                video = VIDEOS.video(VIDEOS.video_id_from(body.get('url') if isinstance(body.get('url'), str) else ''))
+                delta = abs(video['duration'] - float(artifact.get('duration') or 0))
+                if artifact['timing'] == 'timed' and delta > 2:
+                    raise ValueError(f"That video is {video['duration']} s long but this translation's timing is for a "
+                                     f"{float(artifact['duration']):.0f} s recording ({delta:.0f} s apart), so the lyrics "
+                                     'would not line up. Link an upload of the same length (album audio or "Topic" uploads usually match).')
+                music = {'provider': 'youtube', 'id': video['video_id'], 'duration': video['duration'],
+                         'title': video['title'], 'channel': video['channel'], 'alternates': []}
+                return self.respond(200, {'artifact': STORE.relink(artifact_id, music)})
+            if self.path.startswith('/api/library/') and self.path.endswith('/offset'):
+                artifact_id, offset = self.path.split('/')[3], body.get('offset')
+                if not re.fullmatch(r'[a-f0-9]{24}', artifact_id) or type(offset) not in (int, float) or not -30 <= offset <= 30:
+                    raise ValueError('Offset must be between -30 and 30 seconds.')
+                saved = STORE.set_offset(artifact_id, offset)
+                if saved is None:
+                    return self.respond(404, {'error': 'That translation is not in your library.'})
+                return self.respond(200, {'offset': saved})
+            if self.path.startswith('/api/library/') and self.path.endswith('/delete'):
+                artifact_id = self.path.split('/')[3]
+                if not re.fullmatch(r'[a-f0-9]{24}', artifact_id):
+                    raise ValueError('Invalid translation id.')
+                if not STORE.delete(artifact_id):
+                    return self.respond(404, {'error': 'That translation is not in your library.'})
+                return self.respond(200, {'deleted': artifact_id})
             if self.path == '/api/explain':
-                if not MODEL.configured:
-                    return self.respond(503, {'error': 'Azure is not configured.'})
+                model = pick_model(body)
                 artifact_id, line_id, lookup = body.get('artifact_id'), body.get('line_id'), body.get('lookup', False)
                 if not isinstance(artifact_id, str) or not isinstance(line_id, str) or type(lookup) is not bool:
                     raise ValueError('Choose a saved translation line to explain.')
                 artifact = STORE.get(artifact_id)
                 if artifact is None or not any(l['id'] == line_id for l in artifact['lines']):
                     return self.respond(404, {'error': 'That line is not part of a saved translation.'})
-                cached = STORE.get_explanation(explanation_key(artifact, line_id, MODEL.name))
+                check_language(model, artifact['target'])  # explanations are written in the target language
+                cached = STORE.get_explanation(explanation_key(artifact, line_id, model.name))
                 if cached and not (lookup and not cached['used_wikipedia']):
                     return self.respond(200, {'explanation': cached})
-                task = lambda emit, gate: Explainer(MODEL, WIKI, STORE, emit).run(artifact, line_id, lookup)
+                task = lambda emit, gate: Explainer(model, WIKI, STORE, emit).run(artifact, line_id, lookup)
                 return self.respond(202, {'job_id': start_job(task)})
             if self.path == '/api/lyrics':
                 track = validate_track(body.get('track'))
                 candidates = LYRICS.search(track['title'], track['artist'])
                 for candidate in candidates:
                     candidate.update(match_record(track, candidate))
-                candidates.sort(key=lambda row: (not row['compatible'], not row['has_timestamps']))
+                candidates.sort(key=lambda row: (not row['has_lyrics'], not row['compatible'], not row['has_timestamps'],
+                                                 -row.get('line_count', 0)))
                 return self.respond(200, {'results': candidates})
             if self.path == '/api/prepare':
-                if not MODEL.configured:
-                    return self.respond(503, {'error': 'Azure is not configured. Add endpoint, deployment name, and key to .env, then restart.'})
+                model = pick_model(body)
                 record_id, target = body.get('record_id'), body.get('target')
                 if record_id is not None and (type(record_id) is not int or record_id < 1):
                     raise ValueError('Select a valid lyric recording.')
                 if not isinstance(target, str) or target not in LANGUAGES:
                     raise ValueError('Select a supported target language.')
+                check_language(model, target)
                 track = validate_track(body.get('track'))
                 if record_id is None and not (LISTENER.available and UPLOADS.path(track['id'])):
                     raise ValueError('Transcribing without lyrics needs on-device transcription and the shared audio file.')
                 allow_mismatch = body.get('allow_mismatch', False)
                 if type(allow_mismatch) is not bool:
                     raise ValueError('Invalid mismatch confirmation.')
-                task = lambda emit, gate: Agent(MODEL, LocalLyrics(LYRICS, track, allow_mismatch), STORE, emit,
+                task = lambda emit, gate: Agent(model, LocalLyrics(LYRICS, track, allow_mismatch), STORE, emit,
                                          listener=LISTENER).run(record_id, target)
                 return self.respond(202, {'job_id': start_job(task)})
-            if self.path == '/api/discover':
-                if not MODEL.configured:
-                    return self.respond(503, {'error': 'Azure is not configured. Add endpoint, deployment name, and key to .env, then restart.'})
-                if not VIDEOS.configured:
-                    return self.respond(503, {'error': 'YouTube search is not configured. Add YOUTUBE_API_KEY to .env, then restart.'})
+            if self.path == '/api/music/control':
+                if not MUSIC.available:
+                    return self.respond(503, {'error': 'Following the Music app needs macOS with the Music app.'})
+                return self.respond(200, MUSIC.control(body.get('action'), body.get('position')))
+            if self.path == '/api/music/translate':
+                model = pick_model(body)
+                if not MUSIC.available:
+                    return self.respond(503, {'error': 'Following the Music app needs macOS with the Music app.'})
                 target = body.get('target')
                 if not isinstance(target, str) or target not in LANGUAGES:
                     raise ValueError('Choose a supported target language.')
+                check_language(model, target)
+                track = MUSIC.now()['track']
+                if track is None:
+                    raise MusicAppError('Nothing is playing in the Music app. Start the song there, then try again.')
+                task = lambda emit, gate: Agent(model, LYRICS, STORE, emit).follow(target, track)
+                return self.respond(202, {'job_id': start_job(task), 'track': track})
+            if self.path == '/api/discover':
+                model = pick_model(body)
+                if not VIDEOS.configured:
+                    return self.respond(503, {'error': 'YouTube search is not configured. Add YOUTUBE_API_KEY to .env, then restart.'})
+                # A used-up search quota no longer blocks discovery: the agent first looks on the
+                # artist's official channel, which needs no search quota.
+                target = body.get('target')
+                if not isinstance(target, str) or target not in LANGUAGES:
+                    raise ValueError('Choose a supported target language.')
+                check_language(model, target)
                 title, artist = body.get('title'), body.get('artist')
                 for text in (title, artist):
                     if not isinstance(text, str) or not text.strip() or len(text) > 200:
                         raise ValueError('Enter a song title and artist, each under 200 characters.')
                 title, artist = title.strip(), artist.strip()
-                task = lambda emit, gate: Agent(MODEL, LYRICS, STORE, emit, VIDEOS, LISTENER,
+                task = lambda emit, gate: Agent(model, LYRICS, STORE, emit, VIDEOS, LISTENER,
                                                 verify=lambda ids: gate.wait_many(ids, min(VERIFY_SECONDS, 6 + 2.5 * len(ids)))).discover(title, artist, target)
                 return self.respond(202, {'job_id': start_job(task)})
             self.respond(404, {'error': 'Not found.'})
+        except Unavailable as exc:
+            self.respond(503, {'error': str(exc)})
         except (ValueError, json.JSONDecodeError) as exc:
             self.respond(400, {'error': str(exc)})
         except ProviderError as exc:
             self.respond(502, {'error': str(exc)})
+        except MusicAppError as exc:
+            self.respond(409, {'error': str(exc)})
 
 
 def _receive_audio(handler):
@@ -245,7 +349,8 @@ def main():
     port = int(os.getenv('PORT', '8765'))
     server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
     print(f'Lyric Agent: http://127.0.0.1:{port}', flush=True)
-    print(f'Azure configured: {MODEL.configured}. YouTube search configured: {VIDEOS.configured}.', flush=True)
+    print(f'Azure configured: {MODEL.configured}. Local model {LOCAL.tag}: {LOCAL.configured}. '
+          f'YouTube search configured: {VIDEOS.configured}. Music app following: {MUSIC.available}.', flush=True)
     print(f'On-device transcription: {LISTENER.available} ({LISTENER.model}). '
           f'YouTube audio for transcription: {LISTENER.youtube.enabled}.', flush=True)
     try:

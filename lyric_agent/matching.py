@@ -11,11 +11,33 @@ def normalized(value):
     return ' '.join(text.split())
 
 
+# Joiners between credited artists ("Karan Aujla & MXRCI", "X feat. Y", "A, B").
+JOINERS = {'feat', 'ft', 'featuring', 'and', 'with', 'x', 'vs'}
+
+
+def artist_names(credit):
+    text = unicodedata.normalize('NFKC', credit).casefold()
+    for sep in ('&', ',', '+', '/', ';', ' x ', ' feat. ', ' feat ', ' ft. ', ' ft ', ' featuring ', ' with ', ' and ', ' vs '):
+        text = text.replace(sep, '|')
+    return {n for n in (normalized(part) for part in text.split('|')) if n and n not in JOINERS}
+
+
+def same_artist(typed, credit):
+    """Same artist credit, or one credit lists every artist in the other.
+
+    "Karan Aujla" matches "Karan Aujla & MXRCI": featured artists should not break sync.
+    Title and duration checks still guard against a different recording."""
+    if normalized(typed) == normalized(credit):
+        return True
+    a, b = artist_names(typed), artist_names(credit)
+    return bool(a and b) and (a <= b or b <= a)
+
+
 def match_record(track, record):
     reasons = []
     if normalized(track['title']) != normalized(record.get('trackName') or ''):
         reasons.append('Different title or recording version')
-    if normalized(track['artist']) != normalized(record.get('artistName') or ''):
+    if not same_artist(track['artist'], record.get('artistName') or ''):
         reasons.append('Different artist credit')
     try:
         duration = float(record.get('duration') or 0)

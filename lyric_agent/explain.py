@@ -7,6 +7,7 @@ returned, and records which sources were actually read.
 """
 import json
 import time
+from .agent import tool_event
 from datetime import datetime, timezone
 
 PROMPT_VERSION = 'explain-v1'
@@ -92,14 +93,14 @@ class Explainer:
                 return self.store.save_explanation(cache_key(artifact, line_id, self.model.name), result)
             for call in calls[:2]:
                 name = call.get('function', {}).get('name', '')
-                self.emit({'kind': 'tool', 'message': name})
+                self.emit(tool_event(name, call.get('function', {}).get('arguments')))
                 try:
                     args = json.loads(call['function'].get('arguments') or '{}')
                     result, summary = self._tool(name, args, state)
                 except (ValueError, TypeError, KeyError) as exc:
                     result, summary = {'error': str(exc)}, str(exc)
                 self.emit({'kind': 'tool_result', 'tool': name, 'message': summary, 'ok': 'error' not in result})
-                messages.append({'role': 'tool', 'tool_call_id': call['id'], 'content': json.dumps(result, ensure_ascii=False)})
+                messages.append({'role': 'tool', 'tool_call_id': call['id'], 'content': json.dumps(result, ensure_ascii=False, separators=(',', ':'))})
             for call in calls[2:]:
                 messages.append({'role': 'tool', 'tool_call_id': call['id'], 'content': '{"error": "One lookup at a time."}'})
         raise ValueError('The tutor ran out of turns without an explanation.')
