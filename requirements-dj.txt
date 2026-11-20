@@ -1,0 +1,12 @@
+# Optional: AI DJ engine (beats, key, loudness, Demucs stems). Install into .venv:
+#   .venv/bin/pip install -r requirements-dj.txt
+# Demucs and beat_this download their model weights on first use (~80 MB and ~80 MB).
+# allin1 was tried and does not work here: it needs an old NATTEN API that current
+# PyTorch builds lack, so beats come from beat_this (librosa fallback) instead.
+torch==2.15.0
+torchaudio==2.11.1
+demucs==4.1.0
+beat-this==1.1.0
+librosa==1.0.1
+soundfile==0.14.0
+pyloudnorm==0.2.0
