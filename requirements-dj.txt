@@ -10,3 +10,5 @@ beat-this==1.1.0
 librosa==1.0.1
 soundfile==0.14.0
 pyloudnorm==0.2.0
+# Stage 4 mixing: Rubber Band time-stretching, filters, delay/reverb, limiter (no CLI tools needed).
+pedalboard==0.9.26

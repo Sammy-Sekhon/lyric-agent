@@ -184,6 +184,113 @@ def bpm_from_beats(beats):
     return 60.0 / median
 
 
+def _fit_line(points):
+    n = len(points)
+    mk, mt = sum(k for k, _ in points) / n, sum(t for _, t in points) / n
+    var = sum((k - mk) ** 2 for k, _ in points)
+    slope = sum((k - mk) * (t - mt) for k, t in points) / var
+    return mt - slope * mk, slope
+
+
+def beat_period(beats, low=60.0, high=200.0, tol=0.12):
+    """The beat period that best explains the tracked gaps as 1x, 2x or 3x multiples.
+
+    Trackers often alternate between half and full time (0.18/0.36/0.72 s gaps on one
+    salsa song); counting each gap as a multiple of a candidate period finds the pulse."""
+    gaps = sorted(b - a for a, b in zip(beats, beats[1:]) if b > a)
+    if not gaps:
+        return None
+    median = gaps[len(gaps) // 2]
+    best = None
+    for p in (median / 2, median, median * 2, median * 2 / 3, median * 3 / 2):
+        if not low <= 60 / p <= high:
+            continue
+        covered = sum(g for g in gaps if any(abs(g / (m * p) - 1) < tol for m in (1, 2, 3)))
+        score = covered / sum(gaps)
+        if best is None or score > best[0] + 0.02:
+            best = (score, p)
+    return best[1] if best else median
+
+
+def beat_grid(beats, downbeats, duration, tol=0.12, min_run=8, max_median_ms=40, min_coverage=0.5):
+    """Clean tracked beats into steady runs and fit each run with a straight line.
+
+    Inside a run, gaps of 2-4 periods are missed beats (filled in), gaps under 0.7 of a
+    period are extra beats (dropped, e.g. off-beats half a period late), and up to two
+    stray beats are skipped; anything else ends the run (a tempo change, a skit in a
+    music video). Each run of >= min_run beats becomes evenly spaced grid beats.
+    Downbeats: per run, the majority phase (mod 4) of the tracker's downbeats.
+    Returns {'steady': False, ...} when the cleaned grid explains too little."""
+    period = beat_period(beats)
+    if period is None or len(beats) < min_run:
+        return {'steady': False}
+    runs, run, strays = [], [(0, beats[0])], 0
+    for b in beats[1:]:
+        k, last = run[-1]
+        g = b - last
+        m = round(g / period)
+        if g < 0.7 * period:  # an extra beat (e.g. an off-beat half a period late): skip it
+            continue
+        # Tolerance grows a little with each missed beat, but a phase jump (a skit) never fits.
+        if 1 <= m <= 4 and abs(g - m * period) < tol * period * (1 + 0.5 * (m - 1)):
+            run.append((k + m, b))
+            strays = 0
+        elif strays < 2 and g < 4.5 * period:
+            strays += 1  # a stray beat (e.g. a missed beat plus an off-beat): skip it
+        else:
+            runs.append(run)
+            run, strays = [(0, b)], 0
+    runs.append(run)
+    grid_beats, grid_downbeats, residuals, covered, kept = [], [], [], 0.0, []
+    for run in runs:
+        if len(run) < min_run:
+            continue
+        t0, step = _fit_line(run)
+        residuals += [abs(t - (t0 + step * k)) for k, t in run]
+        first, last = run[0][0], run[-1][0]
+        times = [t0 + step * k for k in range(first, last + 1)]
+        votes = [0, 0, 0, 0]
+        for d in downbeats:
+            if times[0] - step / 2 <= d <= times[-1] + step / 2:
+                votes[(round((d - t0) / step) - first) % 4] += 1
+        phase = max(range(4), key=lambda p: (votes[p], -p))
+        grid_beats += times
+        grid_downbeats += times[phase::4]
+        covered += times[-1] - times[0]
+        kept.append({'start': round(times[0], 3), 'end': round(times[-1], 3), 'beats': len(times),
+                     'bpm': round(60 / step, 3)})
+    if not residuals:
+        return {'steady': False, 'period': round(period, 6)}
+    residuals.sort()
+    median_ms = residuals[len(residuals) // 2] * 1000
+    info = {'period': round(period, 6), 'bpm': round(60 / period, 3), 'median_residual_ms': round(median_ms, 1),
+            'coverage': round(covered / duration, 3), 'runs': kept}
+    if median_ms > max_median_ms or covered / duration < min_coverage:
+        return dict(info, steady=False)
+    return dict(info, steady=True, beats=grid_beats, downbeats=grid_downbeats)
+
+
+def run_bpm(runs, start, end, default=None):
+    """Tempo covering the most of [start, end]: runs within 2% of each other count as one
+    tempo (a song at 180 BPM split into many runs beats one long 166 BPM intro)."""
+    groups = []
+    for r in runs or []:
+        seconds = max(0.0, min(r['end'], end) - max(r['start'], start))
+        if seconds <= 0:
+            continue
+        for g in groups:
+            if abs(r['bpm'] / g['bpm'] - 1) <= 0.02:
+                g['seconds'] += seconds
+                g['weighted'] += r['bpm'] * seconds
+                break
+        else:
+            groups.append({'bpm': r['bpm'], 'seconds': seconds, 'weighted': r['bpm'] * seconds})
+    if not groups:
+        return default
+    best = max(groups, key=lambda g: g['seconds'])
+    return round(best['weighted'] / best['seconds'], 3)
+
+
 def phrase_starts(downbeats, bars=8, offset=0):
     """Downbeat times that begin a phrase of `bars` bars, starting at downbeat `offset`."""
     return [downbeats[i] for i in range(offset, len(downbeats), bars)]

@@ -10,7 +10,7 @@ from pathlib import Path
 from . import stems as stem_io
 from . import theory
 
-VERSION = 'dj-analysis-v1'
+VERSION = 'dj-analysis-v5'
 FRAME = 2048
 HOP = 512
 # Krumhansl–Kessler key profiles (major, minor), starting at the tonic.
@@ -162,6 +162,14 @@ def analyze(path, lyrics=None, cache_dir=None, refresh=False, progress=lambda me
     progress('Tracking beats')
     found = beats_with_beat_this(path) or beats_with_librosa(mono, rate, parts['bass'].mean(axis=0) + parts['drums'].mean(axis=0))
     beats, downbeats, tracker = found
+    grid = theory.beat_grid(beats, downbeats, duration)
+    raw = {'beats': [round(b, 3) for b in beats], 'downbeats': [round(d, 3) for d in downbeats]}
+    runs = grid.get('runs') if grid.get('steady') else None
+    if runs:
+        beats, downbeats = grid.pop('beats'), grid.pop('downbeats')
+        bpm = theory.run_bpm(runs, 0, duration)  # the run covering the most of the song
+    else:
+        bpm = theory.bpm_from_beats(beats)
     timings['beats'] = round(time.monotonic() - t, 1)
 
     t = time.monotonic()
@@ -176,8 +184,12 @@ def analyze(path, lyrics=None, cache_dir=None, refresh=False, progress=lambda me
     phrase_list, offset = phrases(bars)
     result = {
         'version': VERSION, 'sha256': sha, 'file': path.name, 'duration': round(duration, 3),
-        'sample_rate': rate, 'bpm': round(theory.bpm_from_beats(beats), 2), 'beat_tracker': tracker,
+        'sample_rate': rate, 'bpm': round(bpm, 2), 'beat_tracker': tracker,
+        # Tempo where a transition meets the song: its opening and its last 40%.
+        'bpm_start': round(theory.run_bpm(runs, 0, max(60.0, duration * 0.2), bpm), 2),
+        'bpm_end': round(theory.run_bpm(runs, duration * 0.6, duration, bpm), 2),
         'beats': [round(b, 3) for b in beats], 'downbeats': [round(d, 3) for d in downbeats],
+        'grid': grid, 'tracked': raw,
         'key': {'tonic': tonic, 'mode': mode, 'name': theory.key_name(tonic, mode),
                 'camelot': theory.camelot(tonic, mode), 'confidence': confidence},
         'lufs': loudness(audio, rate),
