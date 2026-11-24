@@ -4,6 +4,8 @@
   .venv/bin/python -m lyric_agent.dj check A.mp3 B.mp3 [--lyrics-a ...] [--lyrics-b ...]
   .venv/bin/python -m lyric_agent.dj mix A.mp3 B.mp3 [--lyrics-a ...] [--lyrics-b ...]
         [--strategy auto|bass_swap|stem_swap|echo_out] [--out DIR] [--full-mix]
+  .venv/bin/python -m lyric_agent.dj set SONG.mp3 SONG2.mp3 ... [--brief TEXT] [--model azure|local]
+        [--render] [--compare]
 """
 import argparse
 import json
@@ -112,6 +114,89 @@ def mix_command(a, b, args):
     print(f"files      {plan_path}\n           {wav_path}   ({time.monotonic() - started:.1f} s)")
 
 
+def load_env():
+    root = Path(__file__).resolve().parents[2]
+    file = root / '.env'
+    if file.exists():
+        for line in file.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith('#') and '=' in line:
+                key, value = line.split('=', 1)
+                os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+def set_command(args, analyze, with_lyrics, log):
+    from ..core import Store
+    from ..providers import AzureModel, OllamaModel
+    from . import setagent
+    load_env()
+    root = Path(__file__).resolve().parents[2]
+    store = Store(os.getenv('LYRIC_AGENT_DB') or root / 'data' / 'lyrics.sqlite3')
+    analyses = []
+    for path in args.tracks:
+        result = analyze(path, progress=log)
+        result['_path'] = path
+        analyses.append(result)
+    links = setagent.link_library(store, analyses)
+    for k, (result, link) in enumerate(zip(analyses, links)):
+        lines = setagent.timed_lines(link)
+        if lines:
+            analyses[k] = dict(with_lyrics(result, lines), _path=result['_path'])
+    model = AzureModel() if args.model == 'azure' else OllamaModel(os.getenv('LOCAL_MODEL', 'gemma4:12b'),
+                                                                     os.getenv('LOCAL_MODEL_LABEL', 'Gemma 4 12B'))
+    if args.model == 'azure' and not model.configured:
+        raise SystemExit('Azure is not configured in .env.')
+
+    def show(event):
+        if event['kind'] == 'tool':
+            shown = ', '.join(f'{k}={v}' for k, v in (event.get('args') or {}).items() if k != 'reason')
+            print(f'  → {event["message"]}({shown})', file=sys.stderr)
+        elif event['kind'] == 'tool_result' and not event['ok']:
+            print(f'    ✗ {event["message"]}', file=sys.stderr)
+
+    print(f'Planning a set of {len(analyses)} tracks with {args.model} …', file=sys.stderr)
+    agent = setagent.SetAgent(model, analyses, links, emit=show)
+    result = agent.run(args.brief)
+    path = setagent.save(result, args.out)
+    titles = {t['id']: t['title'] for t in result['tracks']}
+    print(f"\n{result['title']}\n{result['description']}\n")
+    for k, t in enumerate(result['tracks']):
+        print(f"  {k + 1}. {t['id']} {t['title']}")
+        if k < len(result['transitions']):
+            tr = result['transitions'][k]
+            p = tr['plan']
+            print(f"       ↓ {p['strategy']}: out {fmt(p['cues']['mix_out_a'])}, in {fmt(p['cues']['mix_in_b'])}"
+                  f" · {tr['reason']}")
+    m = result['metrics']
+    print(f"\nmetrics   {m}")
+    print(f"agent     {result['tokens']} tokens, {result['seconds']} s, model {result['model']}")
+    print(f"saved     {path}")
+    if args.compare:
+        by_id = {t['id']: a for t, a in zip([{'id': f'T{k + 1}'} for k in range(len(analyses))], analyses)}
+        base = setagent.baseline_orders(analyses, twins=agent.twins)
+        print('\ncompare   (best option per pair; None = breaks a set rule: no own time, or one song twice in a row)')
+        print(f"  agent         {result['order']} {m}")
+        for name in ('tempo_sorted', 'greedy'):
+            print(f"  {name:<13} {base[name]} {setagent.evaluate_order(base[name], by_id, twins=agent.twins)}")
+        scored = [setagent.evaluate_order(o, by_id, twins=agent.twins) for o in base['random']]
+        valid = [x for x in scored if x]
+        if valid:
+            avg = {k: round(sum(x[k] for x in valid) / len(valid), 2) for k in valid[0] if k != 'transitions'}
+            print(f"  random x{len(scored):<4}  {len(valid)} playable; mean {avg}")
+    if args.render:
+        import soundfile
+        from .mixer import render_set
+        ordered = [analyses[int(t[1:]) - 1] for t in result['order']]
+        audio, timeline, reports = render_set([tr['plan'] for tr in result['transitions']], ordered)
+        wav = path.with_suffix('.wav')
+        soundfile.write(wav, audio.T, 44100, subtype='PCM_24')
+        checks = ['PASS' if r['rendered_pass'] else 'FAIL' for r in reports]
+        print(f"rendered  {wav} ({fmt(timeline['length'])}); vocal checks {checks}; level {timeline['target_lufs']} LUFS, "
+              f"track gains {timeline['gains_db']} dB, peak before master limiter {timeline['peak_before_master']}")
+        for k, tr in enumerate(timeline['transitions']):
+            print(f"          transition {k + 1} at {fmt(tr['start'])}–{fmt(tr['end'])}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='python -m lyric_agent.dj')
     sub = parser.add_subparsers(dest='command', required=True)
@@ -133,6 +218,13 @@ def main(argv=None):
     mix.add_argument('--strategy', default='auto', choices=['auto', 'bass_swap', 'stem_swap', 'echo_out'])
     mix.add_argument('--out', default='data/dj/out')
     mix.add_argument('--full-mix', action='store_true', help='render the whole mix, not just the transition')
+    sets = sub.add_parser('set', help='let the DJ agent order a set and choose its transitions')
+    sets.add_argument('tracks', nargs='+')
+    sets.add_argument('--brief', default='', help='what the set should feel like')
+    sets.add_argument('--model', default='azure', choices=['azure', 'local'])
+    sets.add_argument('--render', action='store_true', help='render the whole set to a WAV')
+    sets.add_argument('--compare', action='store_true', help='compare with non-AI orderings')
+    sets.add_argument('--out', default='data/dj/sets')
     args = parser.parse_args(argv)
     from .analysis import analyze, with_lyrics
     log = lambda message: print(f'  … {message}', file=sys.stderr)
@@ -148,6 +240,8 @@ def main(argv=None):
         else:
             summary(result)
         return
+    if args.command == 'set':
+        return set_command(args, analyze, with_lyrics, log)
     a, b = run(args.track_a, args.lyrics_a), run(args.track_b, args.lyrics_b)
     if args.command == 'mix':
         return mix_command(a, b, args)

@@ -228,16 +228,13 @@ def b_gain_db(a, b, limit=6.0):
     return round(max(-limit, min(limit, a['lufs'] - b['lufs'])), 2)
 
 
-def plan(a, b, strategy='auto'):
-    """A transition plan from two analyses (with vocal masks, see analysis.with_lyrics)."""
-    if strategy not in STRATEGIES:
-        raise ValueError(f'strategy must be one of {", ".join(STRATEGIES)}.')
+def _base(a, b):
+    """Everything about a pair that does not depend on the chosen cue points."""
     # Tempo where the songs meet: A's ending and B's opening (songs can change tempo).
     tempo = theory.tempo_relation(a.get('bpm_end', a['bpm']), b.get('bpm_start', b['bpm']))
     key_a, key_b = a['key']['camelot'], b['key']['camelot']
-    keys_ok = theory.compatible(key_a, key_b)
     shift = theory.best_shift((a['key']['tonic'], a['key']['mode']), (b['key']['tonic'], b['key']['mode']))
-    base = {
+    return {
         'version': PLAN_VERSION,
         'tracks': {side: {'file': t['file'], 'sha256': t['sha256'], 'duration': t['duration'], 'bpm': t['bpm'],
                           'bpm_at_transition': t.get('bpm_end' if side == 'a' else 'bpm_start', t['bpm']),
@@ -245,59 +242,93 @@ def plan(a, b, strategy='auto'):
                           'vocal_mask_source': t['vocals']['mask_source']}
                    for side, t in (('a', a), ('b', b))},
         'tempo': tempo,
-        'key': {'camelot': [key_a, key_b], 'distance': theory.camelot_distance(key_a, key_b), 'compatible': keys_ok,
-                'pitch_shift_semitones': 0, 'suggested_shift': shift},
+        'key': {'camelot': [key_a, key_b], 'distance': theory.camelot_distance(key_a, key_b),
+                'compatible': theory.compatible(key_a, key_b), 'pitch_shift_semitones': 0, 'suggested_shift': shift},
         'b_gain_db': b_gain_db(a, b),
     }
-    beatmatch_ok = abs(tempo['delta']) <= BEATMATCH_LIMIT
-    reasons = []
+
+
+def _distinct(candidates, limit, key):
+    """Top candidates whose cue points differ by more than 8 s from every one already kept."""
+    kept = []
+    for c in candidates:
+        if all(abs(key(c)[0] - key(k)[0]) > 8 or abs(key(c)[1] - key(k)[1]) > 8 for k in kept):
+            kept.append(c)
+        if len(kept) == limit:
+            break
+    return kept
+
+
+def plan_options(a, b, strategy='auto', limit=3):
+    """Up to `limit` full, clash-free plans for A -> B, best first.
+
+    With strategy 'auto' and beatmatchable tempos this returns distinct beatmatched
+    options plus the best echo-out as a fallback, so a caller (the set agent) can choose."""
+    if strategy not in STRATEGIES:
+        raise ValueError(f'strategy must be one of {", ".join(STRATEGIES)}.')
+    base = _base(a, b)
+    tempo, keys_ok = base['tempo'], base['key']['compatible']
+    reasons, options = [], []
     if strategy in ('auto', 'bass_swap', 'stem_swap'):
-        if not beatmatch_ok:
+        if abs(tempo['delta']) > BEATMATCH_LIMIT:
             reasons.append(f'tempos differ by {tempo["delta"]:+.1%} (> ±{BEATMATCH_LIMIT:.0%})')
         else:
             candidates = _beatmatch_candidates(a, b, tempo)
             if candidates:
                 chosen = strategy if strategy != 'auto' else ('bass_swap' if keys_ok else 'stem_swap')
-                return _beatmatch_plan(base, chosen, candidates, reasons)
-            reasons.append('no phrase pair keeps the vocals apart')
-        if strategy != 'auto':
+                picks = _distinct(candidates, limit, lambda c: (c['overlap'].a_src[0], c['overlap'].b_src[0]))
+                options += [_beatmatch_plan(base, chosen, candidates, reasons, candidates.index(c)) for c in picks]
+            else:
+                reasons.append('no phrase pair keeps the vocals apart')
+        if strategy != 'auto' and not options:
             raise ValueError(f'{strategy} is not possible: {"; ".join(reasons)}.')
-    candidates = _echo_candidates(a, b)
-    if not candidates:
-        raise ValueError('No echo-out point found (track A may be too short).')
-    return _echo_plan(base, candidates, reasons)
+    if strategy in ('auto', 'echo_out') and len(options) < limit + (1 if options else 0):
+        candidates = _echo_candidates(a, b)
+        if not candidates and not options:
+            raise ValueError('No echo-out point found (track A may be too short).')
+        room = limit - len(options) if not options else 1
+        picks = _distinct(candidates, room, lambda c: (c['cut'], c['b_in']))
+        options += [_echo_plan(base, candidates, reasons, candidates.index(c)) for c in picks]
+    return options
 
 
-def _beatmatch_plan(base, strategy, candidates, reasons):
-    best = candidates[0]
+def plan(a, b, strategy='auto'):
+    """The best transition plan from two analyses (with vocal masks, see analysis.with_lyrics)."""
+    return plan_options(a, b, strategy, limit=1)[0]
+
+
+def _beatmatch_plan(base, strategy, candidates, reasons, index=0):
+    best = candidates[index]
     ov = best['overlap']
     cut_bar = None if best['cut'] is None else round(ov.mix_to_bar(best['cut']), 4)
     note = ('A and B keys clash, so bass and harmony swap at one downbeat instead of overlapping'
             if strategy == 'stem_swap' and not base['key']['compatible'] else None)
-    return dict(base, strategy=strategy, reasons=reasons + ([note] if note else []), cues={
+    return dict(base, strategy=strategy, score=best['score'], reasons=reasons + ([note] if note else []), cues={
         'mix_out_a': round(ov.a_src[0], 4), 'a_end': round(ov.a_src[-1], 4),
         'mix_in_b': round(ov.b_src[0], 4), 'b_resume': round(ov.b_src[-1], 4),
         'a_downbeat': ov.i, 'b_downbeat': ov.j,
         'mix_start': round(ov.start, 4), 'mix_end': round(ov.end, 4),
-    }, overlap={'bars': ov.bars, 'b_bars': round(ov.bars / ov.factor, 3), 'a_beat': ov.ia, 'b_beat': ov.jb, 'seconds': round(ov.end - ov.start, 3),
+    }, overlap={'bars': ov.bars, 'b_bars': round(ov.bars / ov.factor, 3), 'a_beat': ov.ia, 'b_beat': ov.jb,
+                'seconds': round(ov.end - ov.start, 3),
                 'a_src': [round(x, 4) for x in ov.a_src], 'b_src': [round(x, 4) for x in ov.b_src],
                 'mix': [round(x, 4) for x in ov.mix]},
         tempo_ramp=ov.tempo_ramp(), automation=automation(strategy, ov.bars, cut_bar),
         vocals=_vocal_summary(best['a_mix'], best['b_mix'], cut=best['cut'], muted=best['muted']),
-        alternatives=[_describe(c) for c in candidates[1:6]])
+        alternatives=[_describe(c) for k, c in enumerate(candidates[:6]) if k != index][:5])
 
 
-def _echo_plan(base, candidates, reasons):
-    best = candidates[0]
-    return dict(base, strategy='echo_out', reasons=reasons, cues={
+def _echo_plan(base, candidates, reasons, index=0):
+    best = candidates[index]
+    end = best['cut'] + best['tail']
+    return dict(base, strategy='echo_out', score=best['score'], reasons=reasons, cues={
         'mix_out_a': round(best['cut'], 4), 'mix_in_b': round(best['b_in'], 4),
         'a_downbeat': best['i'], 'b_downbeat': best['j'],
-        'mix_start': round(best['cut'] - best['bar'], 4), 'mix_end': round(best['cut'] + best['tail'], 4),
-        'b_drop': round(best['drop'], 4),
+        'mix_start': round(best['cut'] - best['bar'], 4), 'mix_end': round(end, 4),
+        'b_drop': round(best['drop'], 4), 'b_resume': round(best['b_in'] + end - best['drop'], 4),
     }, echo={'beat': round(best['beat'], 4), 'bar': round(best['bar'], 4), 'tail': round(best['tail'], 4),
              'feedback': 0.45, 'echo_vocals': best['echo_vocal']},
         vocals=_vocal_summary(best['a_mix'], best['b_mix']),
-        alternatives=[_describe(c) for c in candidates[1:6]])
+        alternatives=[_describe(c) for k, c in enumerate(candidates[:6]) if k != index][:5])
 
 
 def _vocal_summary(a_mix, b_mix, cut=None, muted=0.0):

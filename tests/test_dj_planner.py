@@ -16,7 +16,7 @@ def track(name, bpm, bars, vocals, tonic=9, mode='minor', lufs=-9.0, labels=None
         sung = theory.total(theory.clip(vocals, start, end)) / (end - start)
         label = labels[i] if labels else ('vocal' if sung > 0.15 else 'break')
         phrases.append({'start': start, 'end': end, 'bars': min(8, bars - first), 'first_bar': first,
-                        'vocal': sung, 'label': label})
+                        'vocal': sung, 'label': label, 'db': -10.0 if sung > 0.15 else -15.0})
     return {'file': name, 'sha256': name * 4, 'duration': duration, 'bpm': bpm, 'bpm_start': bpm, 'bpm_end': bpm,
             'beats': beats, 'downbeats': downbeats, 'phrases': phrases, 'lufs': lufs,
             'key': {'tonic': tonic, 'mode': mode, 'name': theory.key_name(tonic, mode),
@@ -178,6 +178,18 @@ class StretchTests(unittest.TestCase):
             errors.append(abs((np.argmax(env[max(0, i - w):i + w]) + max(0, i - w)) / sr - expect))
         self.assertLess(max(errors), 0.010)
         self.assertEqual(list(np.round(curve([[0, 0], [2, 1]], [0, 1, 2, 3]), 3)), [0.0, 0.5, 1.0, 1.0])
+
+    def test_limiter_is_transparent_below_the_ceiling(self):
+        import numpy as np
+        from lyric_agent.dj.mixer import limit
+        t = np.arange(44100) / 44100
+        quiet = np.stack([0.1 * np.sin(2 * np.pi * 440 * t)] * 2).astype('float32')
+        self.assertIs(limit(quiet), quiet)  # pedalboard's limiter turned this up by 4.7 dB
+        loud = quiet * 15
+        loud[:, 30000:] *= 0.05  # a loud passage, then a quiet one
+        out = limit(loud, ceiling_db=-1.0)
+        self.assertLessEqual(float(np.abs(out).max()), 10 ** (-1 / 20) + 1e-6)
+        self.assertTrue(np.allclose(out[:, 33000:], loud[:, 33000:]))  # back to unity after release
 
 
 if __name__ == '__main__':

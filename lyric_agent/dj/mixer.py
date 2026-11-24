@@ -131,9 +131,25 @@ def highpass(audio, cutoffs):
     return out
 
 
-def limit(audio):
-    import pedalboard
-    return pedalboard.Limiter(threshold_db=-1.0, release_ms=100.0)(_np().ascontiguousarray(audio), SR)
+def limit(audio, ceiling_db=-1.0, window_ms=30.0):
+    """Transparent look-ahead peak limiter: unity gain wherever the signal stays under the
+    ceiling, and a gain that never lets a peak through.
+
+    pedalboard's (JUCE) Limiter was not transparent: a -20 dBFS sine came out +4.7 dB louder,
+    so rendered windows jumped in level against the untouched audio. Here the gain needed at
+    each sample is min-filtered over two windows and then averaged over one, so the smoothed
+    gain is never above what any sample needs (a guaranteed ceiling) and changes over ~30 ms."""
+    np = _np()
+    from scipy.ndimage import minimum_filter1d, uniform_filter1d
+    ceiling = 10 ** (ceiling_db / 20)
+    peak = np.max(np.abs(audio), axis=0)
+    if float(peak.max(initial=0.0)) <= ceiling:
+        return audio
+    need = np.minimum(1.0, ceiling / np.maximum(peak, 1e-9))
+    w = max(3, int(SR * window_ms / 1000) | 1)
+    gain = uniform_filter1d(minimum_filter1d(need, 2 * w + 1, mode='nearest'), w, mode='nearest')
+    gain = np.minimum(gain, need)  # guard against float rounding at the window edges
+    return (audio * gain).astype('float32')
 
 
 def vocal_windows(bus, start, threshold_db):
@@ -159,39 +175,130 @@ def _gain(plan, b_audio):
     return max(1.0, min(gain, 0.98 / peak)) if gain > 1 else gain
 
 
-def render(plan, a, b, pre=8.0, post=8.0, full=False, a_audio=None, b_audio=None):
-    """Render `plan` (planner.plan) for analyses a and b. Returns (stereo float32 audio,
-    report). `full` renders the whole mix; otherwise pre/post seconds around the window."""
+def transition(plan, a, b, a_audio, b_audio, b_gain=None):
+    """Render one plan's transition window. Returns (region audio, B gain, B resume time,
+    report). The region starts at the plan's mix_start in A's own time. `b_gain` (linear,
+    relative to A) overrides the plan's loudness match, e.g. when a set levels every track."""
     from .planner import validate_plan
     errors = validate_plan(plan)
     if errors:
         raise ValueError('Invalid plan: ' + ' '.join(errors))
-    a_audio = stem_io.load_audio(a['_path']) if a_audio is None else a_audio
-    b_audio = stem_io.load_audio(b['_path']) if b_audio is None else b_audio
     a_stems = stem_io.load_stems(a['stems'])
-    g_b = _gain(plan, b_audio)
+    g_b = _gain(plan, b_audio) if b_gain is None else b_gain
     if plan['strategy'] == 'echo_out':
         region, a_voc, b_voc, extra = _echo_region(plan, a_audio, a_stems, b_audio, b['stems'], g_b)
     else:
         b_stems = stem_io.load_stems(b['stems'])
         region, a_voc, b_voc, extra = _beatmatch_region(plan, a_stems, b_stems, g_b)
-    cues = plan['cues']
-    t0, t1 = cues['mix_start'], cues['mix_end']
-    b_from = extra['b_resume']   # B source time that plays at mix time t1
-    w0 = 0.0 if full else max(0.0, t0 - pre)
-    w1 = t1 + ((b['duration'] - b_from) if full else post)
-    out = _assemble(region, t0, t1, w0, w1, a_audio, b_audio, b_from, g_b)
+    t0, t1 = plan['cues']['mix_start'], plan['cues']['mix_end']
     # Rendered vocal check: measure both vocal buses over the window.
     a_win = vocal_windows(a_voc, t0, a['vocals']['threshold_db'])
     b_win = vocal_windows(b_voc, t0, b['vocals']['threshold_db'] + 20 * math.log10(max(g_b, 1e-6)))
     rendered = theory.overlap_seconds(a_win, b_win)
-    report = {'window': [round(w0, 3), round(w1, 3)], 'transition': [t0, t1],
-              'b_gain_db_applied': round(20 * math.log10(max(g_b, 1e-6)), 2),
+    report = {'transition': [t0, t1], 'b_gain_db_applied': round(20 * math.log10(max(g_b, 1e-6)), 2),
               'stretch_drift_ms': extra.get('drift', {}), 'peak_before_limiter': extra.get('peak'),
               'rendered_vocal_overlap_seconds': rendered, 'rendered_pass': rendered == 0.0,
               'a_vocal_windows': [[round(s, 2), round(e, 2)] for s, e in a_win[-4:]],
               'b_vocal_windows': [[round(s, 2), round(e, 2)] for s, e in b_win[:4]]}
-    return out, report
+    return region, g_b, extra['b_resume'], report
+
+
+def render(plan, a, b, pre=8.0, post=8.0, full=False, a_audio=None, b_audio=None):
+    """Render `plan` (planner.plan) for analyses a and b. Returns (stereo float32 audio,
+    report). `full` renders the whole mix; otherwise pre/post seconds around the window."""
+    a_audio = stem_io.load_audio(a['_path']) if a_audio is None else a_audio
+    b_audio = stem_io.load_audio(b['_path']) if b_audio is None else b_audio
+    region, g_b, b_from, report = transition(plan, a, b, a_audio, b_audio)
+    t0, t1 = plan['cues']['mix_start'], plan['cues']['mix_end']
+    w0 = 0.0 if full else max(0.0, t0 - pre)
+    w1 = t1 + ((b['duration'] - b_from) if full else post)
+    out = _assemble(region, t0, t1, w0, w1, a_audio, b_audio, b_from, g_b)
+    return out, dict(report, window=[round(w0, 3), round(w1, 3)])
+
+
+def set_timeline(plans, durations):
+    """Where each track and transition sits in a whole set (seconds).
+
+    G[k] is the set time of track k's own 0:00, so track k at its own time t is heard at
+    G[k] + t while it plays untouched. Transition k (track k -> k+1) starts at track k's
+    mix_start and ends at its mix_end; track k+1 then continues from b_resume."""
+    offsets, spans = [0.0], []
+    for k, plan in enumerate(plans):
+        cues = plan['cues']
+        # Track k plays untouched from where its incoming transition hands over to it.
+        spans.append({'track': k, 'from': plans[k - 1]['cues']['b_resume'] if k else 0.0, 'to': cues['mix_start']})
+        offsets.append(offsets[k] + cues['mix_end'] - cues['b_resume'])
+    last = len(plans)
+    spans.append({'track': last, 'from': plans[-1]['cues']['b_resume'] if plans else 0.0, 'to': durations[last]})
+    transitions = [{'index': k, 'start': offsets[k] + p['cues']['mix_start'], 'end': offsets[k] + p['cues']['mix_end']}
+                   for k, p in enumerate(plans)]
+    return {'offsets': offsets, 'spans': spans, 'transitions': transitions,
+            'length': offsets[last] + durations[last]}
+
+
+def set_gains(analyses, limit_db=6.0):
+    """Every track to one loudness target (the set's median LUFS), at most ±limit_db each.
+
+    Chaining each transition's relative gain drifted: one loud master turned every later
+    track down (a set sank from -8.5 to -12 LUFS). Absolute targets cannot drift."""
+    levels = sorted(a['lufs'] for a in analyses if a.get('lufs') is not None)
+    if not levels:
+        return [1.0] * len(analyses), None
+    target = levels[len(levels) // 2]
+    gains = []
+    for a in analyses:
+        db = 0.0 if a.get('lufs') is None else max(-limit_db, min(limit_db, target - a['lufs']))
+        gains.append(10 ** (db / 20))
+    return gains, target
+
+
+def render_set(plans, analyses, audios=None):
+    """Render a whole set: untouched tracks joined by rendered transitions, every track
+    levelled to one loudness, then a master limiter (decoded MP3s already peak above
+    full scale). Returns (audio, timeline, reports)."""
+    np = _np()
+    if len(analyses) != len(plans) + 1:
+        raise ValueError('A set needs one more track than transitions.')
+    audios = audios or [stem_io.load_audio(a['_path']) for a in analyses]
+    timeline = set_timeline(plans, [a['duration'] for a in analyses])
+    gains, target = set_gains(analyses)
+    timeline['target_lufs'] = target
+    timeline['gains_db'] = [round(20 * math.log10(g), 2) for g in gains]
+    regions, reports = [], []
+    for k, plan in enumerate(plans):
+        region, _, _, report = transition(plan, analyses[k], analyses[k + 1], audios[k], audios[k + 1],
+                                          b_gain=gains[k + 1] / gains[k])
+        regions.append(region)
+        reports.append(report)
+    out = np.zeros((2, _seconds_to_samples(timeline['length']) + 1), dtype='float32')
+    x = _seconds_to_samples(XFADE)
+    ramp = ((1 - np.cos(np.linspace(0, np.pi, x))) / 2).astype('float32')
+
+    def place(piece, at, fade_in, fade_out, gain):
+        piece = piece * gain
+        if fade_in:
+            piece[:, :x] *= ramp
+        if fade_out:
+            piece[:, -x:] *= ramp[::-1]
+        i = _seconds_to_samples(at)
+        j = min(i + piece.shape[-1], out.shape[-1])
+        out[:, i:j] += piece[:, :j - i]
+
+    for span in timeline['spans']:
+        k, g = span['track'], timeline['offsets'][span['track']]
+        first, last = k == 0, k == len(plans)
+        start = span['from'] - (0 if first else XFADE)
+        end = span['to'] + (0 if last else XFADE)
+        if end - start <= 2 * XFADE:
+            raise ValueError(f'Track {k + 1} has no time of its own between its two transitions.')
+        place(_slice(audios[k], start, end), g + start, not first, not last, gains[k])
+    for k, region in enumerate(regions):
+        place(region, timeline['offsets'][k] + plans[k]['cues']['mix_start'], True, True, gains[k])
+    timeline['peak_before_master'] = round(float(np.max(np.abs(out))), 3)
+    out = limit(out, ceiling_db=-0.3)
+    for k, report in enumerate(reports):
+        report['set_time'] = [round(timeline['transitions'][k]['start'], 3), round(timeline['transitions'][k]['end'], 3)]
+    return out, timeline, reports
 
 
 def _beatmatch_region(plan, a_stems, b_stems, g_b):
