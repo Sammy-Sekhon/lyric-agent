@@ -39,7 +39,9 @@ svg{width:1em;height:1em;fill:currentColor}
 .topbar{height:var(--top);display:flex;align-items:center;gap:20px;padding:0 24px}
 .brand{font:700 19px/1 var(--display);letter-spacing:-.03em;color:var(--text);text-decoration:none}
 .brand span{color:var(--accent);margin:0 1px;transition:color 1.6s}
-.status{margin-left:auto;display:flex;gap:8px}
+.status{margin-left:auto;display:flex;gap:8px;min-width:0;overflow-x:auto;scrollbar-width:none}
+.status::-webkit-scrollbar{display:none}
+.status .chip{flex-shrink:0}
 .chip{display:inline-flex;align-items:center;gap:7px;padding:5px 11px;border-radius:99px;background:var(--fill);border:1px solid var(--hair);font-size:12px;color:var(--muted)}
 .chip i{width:7px;height:7px;border-radius:50%;background:#77777f}
 .chip.ok i{background:#5ee08f;box-shadow:0 0 0 3px rgba(94,224,143,.18)}
@@ -358,3 +360,27 @@ input[type=file]{max-width:100%;font-size:13px;color:var(--muted)}
 .lyrics.handoff{animation:handoff .7s ease-out}
 @keyframes handoff{from{opacity:0;transform:translateY(18px);filter:blur(6px)}}
 @media (prefers-reduced-motion:reduce){.lyrics.handoff{animation:none}}
+
+/* Settings: API keys and endpoint, entered in the app instead of .env */
+.settings-btn{display:inline-flex;align-items:center;gap:7px;padding:5px 12px 5px 9px;border-radius:99px;background:var(--fill);border:1px solid var(--hair);font-size:12px;color:var(--text);transition:background .2s}
+.settings-btn:hover,.settings-btn:focus-visible{background:var(--fill-2)}
+.settings-btn svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.settings-btn.attention{border-color:#ff9f6e;box-shadow:0 0 0 3px rgba(255,159,110,.18)}
+.settings{width:min(560px,calc(100vw - 24px));max-height:calc(100dvh - 24px);overflow:auto;padding:22px 24px 20px;border:1px solid var(--hair);border-radius:22px;background:rgba(18,16,26,.96);color:var(--text);box-shadow:0 30px 80px rgba(0,0,0,.6)}
+.settings::backdrop{background:rgba(4,4,8,.6);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)}
+.settings-head{display:flex;align-items:center;justify-content:space-between}
+.settings-head h2{margin:0;font-size:20px}
+.settings .hint code{font-size:12px;padding:1px 5px;border-radius:6px;background:var(--fill-2)}
+.settings .hint a{color:var(--text)}
+.settings fieldset{margin:16px 0 0;padding:14px 16px 16px;border:1px solid var(--hair);border-radius:16px}
+.settings legend{padding:0 6px;font-weight:650;font-size:14px}
+.settings legend span{font-weight:400;color:var(--muted);margin-left:4px}
+.settings-checks{list-style:none;margin:14px 0 0;padding:0;display:grid;gap:6px}
+.settings-checks:empty{display:none}
+.settings-checks li{padding:9px 12px;border-radius:12px;font-size:13px;line-height:1.45;background:var(--fill)}
+.settings-checks li.ok{background:rgba(94,224,143,.12);color:#b6f3cb}
+.settings-checks li.bad{background:rgba(255,159,110,.13);color:#ffd2bb}
+.settings-actions{display:flex;gap:10px;margin-top:16px}
+.settings-actions .primary,.settings-actions .ghost{margin-top:0}
+@media (max-width:640px){.settings-btn span{display:none}.settings-btn{padding:6px}.topbar{gap:12px}}
+.settings-btn{flex-shrink:0}

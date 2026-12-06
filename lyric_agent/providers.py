@@ -131,9 +131,9 @@ class AzureModel:
 
     def complete(self, messages, tools, tool_choice='auto'):
         if not self.configured:
-            raise ProviderError('Configure AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY, and AZURE_OPENAI_DEPLOYMENT in .env.')
+            raise ProviderError('Add your Azure endpoint, deployment name and API key in Settings (or in .env).')
         parsed = urllib.parse.urlparse(self.endpoint)
-        if parsed.scheme != 'https' or not parsed.hostname or not parsed.hostname.endswith(('.openai.azure.com', '.services.ai.azure.com')):
+        if parsed.scheme != 'https' or not parsed.hostname or not parsed.hostname.endswith(('.openai.azure.com', '.services.ai.azure.com', '.cognitiveservices.azure.com')):
             raise ProviderError('Use an HTTPS Azure OpenAI resource endpoint.')
         base = self.endpoint if self.endpoint.endswith('/openai/v1') else self.endpoint + '/openai/v1'
         payload = ({'model': self.name, 'messages': messages, 'reasoning_effort': 'none', 'max_completion_tokens': 6000}
@@ -267,7 +267,7 @@ class YouTube:
 
     def search(self, query, limit=25, syndicated=True):
         if not self.configured:
-            raise ProviderError('Configure YOUTUBE_API_KEY in .env to let the agent find songs.')
+            raise ProviderError('Add a YouTube API key in Settings (or YOUTUBE_API_KEY in .env) to let the agent find songs.')
         if not isinstance(query, str) or not query.strip() or len(query) > 200:
             raise ValueError('A search query under 200 characters is required.')
         cache_key = json.dumps([' '.join(query.casefold().split()), limit, syndicated], ensure_ascii=False)
@@ -305,7 +305,7 @@ class YouTube:
     def video(self, video_id):
         """Details for one video via videos.list (1 unit; not the daily search quota)."""
         if not self.configured:
-            raise ProviderError('Configure YOUTUBE_API_KEY in .env to link YouTube videos.')
+            raise ProviderError('Add a YouTube API key in Settings (or YOUTUBE_API_KEY in .env) to link YouTube videos.')
         rows = self._details([video_id])
         if not rows:
             raise ValueError('That video was not found, is live, longer than two hours, or its owner does not allow embedding.')

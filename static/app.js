@@ -25,7 +25,7 @@ function renderModels(){
   const pick=modelInfo(saved)?.available?saved:(status.models||[]).find(m=>m.available)?.id||'azure';
   for(const m of status.models||[]){
     const b=element('button',m.label);b.type='button';b.dataset.model=m.id;b.disabled=!m.available;
-    b.title=m.available?`${m.label} · ${m.where}`:(m.id==='local'?`Not available: start Ollama and pull ${m.name.replace('ollama/','')}`:'Not configured in .env');
+    b.title=m.available?`${m.label} · ${m.where}`:(m.id==='local'?`Not available: start Ollama and pull ${m.name.replace('ollama/','')}`:'Not set up yet: open Settings (top right)');
     b.onclick=()=>setModel(m.id);box.append(b);
   }
   setModel(pick);
@@ -677,26 +677,66 @@ async function refreshStatus(){
   const chip=(id,ok,title)=>{$(id).classList.toggle('ok',ok);$(id).classList.toggle('off',!ok);$(id).title=title;};
   const localModel=modelInfo('local');
   if(localModel){$('local-chip').replaceChildren(element('i'),localModel.label);chip('local-chip',localModel.available,localModel.available?`${localModel.label} on ${localModel.where}`:`Start Ollama and pull ${localModel.name.replace('ollama/','')}`);}else $('local-chip').hidden=true;
-  chip('azure-chip',status.azure_configured,status.azure_configured?`Azure model: ${status.model}`:'Azure is not configured in .env');
+  chip('azure-chip',status.azure_configured,status.azure_configured?`Azure model: ${status.model}`:'Azure is not set up: open Settings');
   const quota=status.youtube_quota||{};
-  chip('youtube-chip',status.youtube_configured&&!quota.exhausted,!status.youtube_configured?'Add YOUTUBE_API_KEY to .env':quota.exhausted?quota.message+' Artist-channel lookups still work.':'YouTube search ready');
+  chip('youtube-chip',status.youtube_configured&&!quota.exhausted,!status.youtube_configured?'No YouTube key: open Settings':quota.exhausted?quota.message+' Artist-channel lookups still work.':'YouTube search ready');
   const tx=status.transcription||{};
   chip('whisper-chip',!!tx.available,tx.available?`On-device speech recognition: ${tx.model}${tx.youtube_audio?' · can listen to YouTube songs':' · YouTube listening off'}`:'Install requirements-audio.txt to enable on-device transcription');
   $('music-mode').hidden=!status.apple_music?.available;
   if(!status.dj?.available)$('dj-note').textContent='The AI DJ needs the optional packages: .venv/bin/pip install -r requirements-dj.txt, then restart the server.';
-  $('discover-note').textContent=!status.youtube_configured?'Add a free YOUTUBE_API_KEY to .env and restart to let the agent find songs. You can still use your own audio file below.'
+  $('discover-note').textContent=!status.youtube_configured?'Open Settings (top right) and add a free YouTube API key to let the agent find songs. You can still use your own audio file below.'
     :quota.exhausted?'YouTube’s search limit is reached for now, so the agent will only look on the artist’s official YouTube channel (that needs no search quota). Saved songs and your own audio still work.'
     :tx.available&&tx.youtube_audio?'The agent finds the lyrics and a matching recording, then translates. If the lyrics are unsynced or missing, it listens to the song on this computer to time or transcribe them.'
     :'The agent finds the lyrics and a recording whose length matches them, then translates the whole song. Nothing is downloaded.';
   $('discover-note').classList.toggle('warn',!!quota.exhausted);
+  $('settings-open').classList.toggle('attention',!status.azure_configured||!status.youtube_configured);
   controls();
 }
+/* ---------- Settings: keys and endpoint without editing .env ---------- */
+const SETTING_INPUTS=['set-endpoint','set-deployment','set-azure-key','set-youtube-key'];
+function fillSettings(){
+  const saved=status.settings||{};
+  for(const id of SETTING_INPUTS){
+    const input=$(id),info=saved[input.dataset.name]||{};
+    if(info.secret){input.value='';input.placeholder=info.set?'Saved · leave blank to keep it':'Paste your key';}
+    else input.value=info.value||'';
+  }
+}
+function openSettings(){
+  fillSettings();$('settings-checks').replaceChildren();
+  $('settings').showModal();
+  ($(SETTING_INPUTS.find(id=>!(status.settings||{})[$(id).dataset.name]?.set)||'set-endpoint')).focus();
+}
+function closeSettings(){$('settings').close();}
+$('settings-open').onclick=openSettings;
+$('settings-close').onclick=closeSettings;$('settings-cancel').onclick=closeSettings;
+$('settings-form').onsubmit=async e=>{
+  e.preventDefault();
+  const saved=status.settings||{},values={};
+  for(const id of SETTING_INPUTS){
+    const input=$(id),name=input.dataset.name,value=input.value.trim();
+    if(value&&value!==(saved[name]?.value||''))values[name]=value;
+  }
+  const button=$('settings-save'),checks=$('settings-checks');
+  button.disabled=true;button.textContent='Saving and testing…';checks.replaceChildren();
+  try{
+    const result=await api('/api/settings',{values,test:true});
+    await refreshStatus();renderModels();fillSettings();
+    const rows=Object.values(result.checks).filter(Boolean);
+    if(result.saved.length)checks.append(element('li',`Saved ${result.saved.length} setting${result.saved.length>1?'s':''}.`,'ok'));
+    for(const c of rows)checks.append(element('li',c.message,c.ok?'ok':'bad'));
+    if(!status.azure_configured)checks.append(element('li','Azure still needs '+['AZURE_OPENAI_ENDPOINT','AZURE_OPENAI_DEPLOYMENT','AZURE_OPENAI_API_KEY'].filter(n=>!status.settings[n].set).map(n=>({AZURE_OPENAI_ENDPOINT:'the endpoint',AZURE_OPENAI_DEPLOYMENT:'the deployment name',AZURE_OPENAI_API_KEY:'the API key'})[n]).join(', ')+'.','bad'));
+    if(!status.youtube_configured)checks.append(element('li','No YouTube key yet: you can still translate your own audio files.','bad'));
+  }catch(err){checks.append(element('li',err.message,'bad'));}
+  finally{button.disabled=false;button.textContent='Save & test';}
+};
 async function init(){
   welcome();
   try{
     await refreshStatus();
     languages=status.languages;
     renderModels();  // also renders the languages the chosen model supports
+    if(!status.azure_configured&&!status.youtube_configured)openSettings();  // first run: nothing set up yet
     $('language').addEventListener('change',()=>store.set('lyric-language',$('language').value));
     await library();
     if(status.dj?.available)await djSavedSets();

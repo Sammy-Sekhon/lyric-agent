@@ -21,13 +21,18 @@ from .languages import LANGUAGES
 from .listen import Listener, Transcriber, UploadCache, YouTubeAudio, vocals_available
 from .dj.service import DJService
 from .words import timing_task
+from . import settings
 from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
+# LYRIC_AGENT_ENV lets tests and scratch servers use another settings file than the user's .env.
+ENV_FILE = Path(os.getenv('LYRIC_AGENT_ENV') or ROOT / '.env')
+
+
 def load_env():
-    file = ROOT / '.env'
+    file = ENV_FILE
     if file.exists():
         for line in file.read_text().splitlines():
             line = line.strip()
@@ -52,7 +57,7 @@ def pick_model(body):
         raise ValueError('Choose model "azure" or "local".')
     model = MODELS[choice]
     if not model.configured:
-        hint = ('Add endpoint, deployment name, and key to .env, then restart.' if choice == 'azure' else
+        hint = ('Open Settings (top right) to add your Azure endpoint, deployment name and API key.' if choice == 'azure' else
                 f'Start Ollama and run: ollama pull {LOCAL.tag}')
         raise Unavailable(f'{model.label} is not available. {hint}')
     return model
@@ -66,6 +71,54 @@ def check_language(model, target):
 
 class Unavailable(Exception):
     pass
+
+
+SETTINGS_LOCK = threading.Lock()
+
+
+def save_settings(values, test=False):
+    """Settings dialog: validate, write to .env, apply to the running server, optionally test."""
+    updates = settings.clean(values)
+    with SETTINGS_LOCK:
+        if updates:
+            settings.write_env(ENV_FILE, updates, ROOT / '.env.example')
+            os.environ.update(updates)
+            MODEL.__init__()  # re-reads endpoint, deployment and key
+            if 'YOUTUBE_API_KEY' in updates:
+                VIDEOS.key = updates['YOUTUBE_API_KEY']
+                VIDEOS.exhausted_until = 0.0  # a new key has its own quota
+    checks = {}
+    if test:
+        checks['azure'] = check(lambda: MODEL.complete([{'role': 'user', 'content': 'Reply with the word OK.'}], []),
+                                MODEL.configured, 'Azure')
+        checks['youtube'] = check(lambda: VIDEOS._get('videos', {'part': 'id', 'id': 'jNQXAC9IVRw'}), VIDEOS.configured, 'YouTube')  # 1 unit
+    return {'saved': sorted(updates), 'settings': settings.summary(), 'checks': checks}
+
+
+def check(call, configured, service):
+    """One small real request, reported in words: {'ok': bool, 'message': str} or None if not set up."""
+    if not configured:
+        return None
+    try:
+        call()
+        return {'ok': True, 'message': f'{service} is connected.'}
+    except ProviderError as exc:
+        status = getattr(exc, 'status', None)
+        if status in (401, 403) or (status == 400 and service == 'YouTube'):  # YouTube: 400 keyInvalid
+            hint = ('the key was refused. Copy KEY 1 from "Keys and Endpoint" for this resource.' if service == 'Azure' else
+                    'the key was refused. Check that YouTube Data API v3 is enabled for the key\'s project.')
+        elif status == 404 and service == 'Azure':
+            hint = 'no deployment with that name was found at this endpoint. Use the deployment name, not the model name.'
+        elif status is None:  # DNS failure, refused or dropped connection
+            hint = ('could not reach that endpoint. Check the resource name in the address.' if service == 'Azure' else
+                    'could not reach YouTube. Check your internet connection.')
+        elif status == 429:
+            hint = 'the key works but its quota is used up for now.'
+        else:
+            hint = str(exc)
+        return {'ok': False, 'message': f'{service}: {hint}'}
+    except Exception as exc:  # e.g. a ValueError from an unexpected answer
+        return {'ok': False, 'message': f'{service}: {exc}'}
 # Searches are cached (each costs daily YouTube quota); Wikidata names artists' official channels,
 # whose uploads can be listed without search quota.
 VIDEOS = YouTube(cache=STORE, artists=Wikidata(cache=STORE))
@@ -176,6 +229,7 @@ class Handler(BaseHTTPRequestHandler):
                                                             'youtube_audio': LISTENER.youtube.enabled,
                                                             'vocals': vocals_available()},
                                           'dj': {'available': DJ.available},
+                                          'settings': settings.summary(),
                                           'languages': LANGUAGES, 'lyrics_provider': 'LRCLIB'})
             if route == '/api/music/now':
                 if not MUSIC.available:
@@ -249,6 +303,8 @@ class Handler(BaseHTTPRequestHandler):
                 music = {'provider': 'youtube', 'id': video['video_id'], 'duration': video['duration'],
                          'title': video['title'], 'channel': video['channel'], 'alternates': []}
                 return self.respond(200, {'artifact': STORE.relink(artifact_id, music)})
+            if self.path == '/api/settings':
+                return self.respond(200, save_settings(body.get('values') or {}, body.get('test') is True))
             if self.path == '/api/dj/plan':
                 if not DJ.available:
                     raise Unavailable('The DJ needs the optional packages in requirements-dj.txt.')
@@ -370,7 +426,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/api/discover':
                 model = pick_model(body)
                 if not VIDEOS.configured:
-                    return self.respond(503, {'error': 'YouTube search is not configured. Add YOUTUBE_API_KEY to .env, then restart.'})
+                    return self.respond(503, {'error': 'YouTube search is not configured. Open Settings (top right) to add a free YouTube API key.'})
                 # A used-up search quota no longer blocks discovery: the agent first looks on the
                 # artist's official channel, which needs no search quota.
                 target = body.get('target')

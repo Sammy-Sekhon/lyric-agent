@@ -19,6 +19,10 @@
     <span class="chip" id="whisper-chip"><i></i>Whisper</span>
     <span class="chip" id="local-chip"><i></i>Local model</span>
   </div>
+  <button type="button" class="settings-btn" id="settings-open" aria-haspopup="dialog" title="Settings: API keys and endpoint">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+    <span>Settings</span>
+  </button>
 </header>
 
 <div class="app">
@@ -199,6 +203,39 @@
     </footer>
   </main>
 </div>
+
+<dialog id="settings" class="settings" aria-labelledby="settings-title">
+  <form id="settings-form" autocomplete="off" novalidate>
+    <div class="settings-head">
+      <h2 id="settings-title">Settings</h2>
+      <button type="button" id="settings-close" class="icon-btn" aria-label="Close settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <p class="hint">Paste your keys here; there is no file to edit. They are saved in the app’s <code>.env</code> file on this computer and are sent only to Azure and Google. Saved keys are never shown again. Leave a key blank to keep the saved one.</p>
+    <fieldset>
+      <legend>Azure OpenAI <span>translation model</span></legend>
+      <label for="set-endpoint">Endpoint</label>
+      <input id="set-endpoint" data-name="AZURE_OPENAI_ENDPOINT" inputmode="url" spellcheck="false" placeholder="https://your-resource.openai.azure.com">
+      <label for="set-deployment">Deployment name</label>
+      <input id="set-deployment" data-name="AZURE_OPENAI_DEPLOYMENT" spellcheck="false" placeholder="The name you gave the model, e.g. gpt-6-luna">
+      <label for="set-azure-key">API key</label>
+      <input id="set-azure-key" data-name="AZURE_OPENAI_API_KEY" type="password" spellcheck="false" autocomplete="new-password">
+      <p class="hint">In Azure AI Foundry, open your model deployment and copy its endpoint (the full “Target URI” is fine), the deployment name and a key.</p>
+    </fieldset>
+    <fieldset>
+      <legend>YouTube <span>finding songs</span></legend>
+      <label for="set-youtube-key">YouTube Data API key</label>
+      <input id="set-youtube-key" data-name="YOUTUBE_API_KEY" type="password" spellcheck="false" autocomplete="new-password">
+      <p class="hint">Free. In the Google Cloud console, enable “YouTube Data API v3”, then Credentials → Create credentials → API key. <a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank" rel="noopener noreferrer">Open the console</a></p>
+    </fieldset>
+    <ul id="settings-checks" class="settings-checks" aria-live="polite"></ul>
+    <div class="settings-actions">
+      <button type="button" id="settings-cancel" class="ghost">Close</button>
+      <button type="submit" id="settings-save" class="primary">Save &amp; test</button>
+    </div>
+  </form>
+</dialog>
 
 <audio id="audio" preload="metadata"></audio>
 <p id="message" role="status" aria-live="polite"></p>

@@ -303,6 +303,34 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(self.call(f'/api/dj/sets/{set_id}/t9.wav')[0], 404)
             self.assertEqual(self.call('/api/dj/sets/0000000000000000')[0], 404)
 
+    def test_settings_are_saved_applied_and_never_echoed(self):
+        from unittest.mock import patch
+        env = os.path.join(TEMP.name, 'settings.env')
+        key = 'k' * 39
+        with patch.object(server, 'ENV_FILE', server.Path(env)), \
+                patch.dict(os.environ, {}, clear=False), \
+                patch.object(server.MODEL, 'complete', side_effect=server.ProviderError('x', status=401)), \
+                patch.object(server.VIDEOS, '_get', return_value={'items': []}):
+            status, body = self.call('/api/settings', {'values': {
+                'AZURE_OPENAI_ENDPOINT': 'https://unit.openai.azure.com/openai/v1/chat/completions',
+                'AZURE_OPENAI_DEPLOYMENT': 'luna', 'AZURE_OPENAI_API_KEY': key, 'YOUTUBE_API_KEY': key}, 'test': True})
+            self.assertEqual(status, 200)
+            self.assertNotIn(key, json.dumps(body))
+            self.assertEqual(body['settings']['AZURE_OPENAI_ENDPOINT']['value'], 'https://unit.openai.azure.com')
+            self.assertTrue(body['checks']['youtube']['ok'])
+            self.assertFalse(body['checks']['azure']['ok'])
+            self.assertIn('refused', body['checks']['azure']['message'])
+            self.assertTrue(server.MODEL.configured)
+            self.assertIn(f'YOUTUBE_API_KEY={key}', server.Path(env).read_text())
+            status, page = self.call('/api/status')
+            self.assertNotIn(key, json.dumps(page))
+            status, body = self.call('/api/settings', {'values': {'AZURE_OPENAI_ENDPOINT': 'https://example.com'}})
+            self.assertEqual(status, 400)
+            status, _ = self.call('/api/settings', {'values': {}}, headers={'X-Lyric-Agent': '0'})
+            self.assertEqual(status, 403)
+        server.MODEL.__init__()  # back to the environment without the test keys
+        server.VIDEOS.key = os.getenv('YOUTUBE_API_KEY', '')
+
     def test_posts_require_the_app_header(self):
         status, _ = self.call('/api/explain', {'artifact_id': 'x', 'line_id': 'L001'}, {'X-Lyric-Agent': '0'})
         self.assertEqual(status, 403)

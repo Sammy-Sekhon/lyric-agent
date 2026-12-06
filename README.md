@@ -63,6 +63,7 @@ The server enforces its rules in code, not in the prompt: the model can only pic
 | `lyric_agent/explain.py`, `romanize.py` | Explain-a-line and romanization agents |
 | `lyric_agent/providers.py` | LRCLIB, YouTube Data API, Wikipedia/Wikidata, Azure and Ollama clients |
 | `lyric_agent/core.py` | LRC parsing, translation validation, SQLite library |
+| `lyric_agent/settings.py` | Keys entered in the Settings window: validation and saving to `.env` |
 | `lyric_agent/listen.py`, `align.py`, `words.py` | On-device listening, lyric alignment, word timing |
 | `lyric_agent/music_app.py` | macOS Music app integration (AppleScript) |
 | `lyric_agent/dj/` | AI DJ: analysis, planner, mixer, set agent, CLI |
@@ -81,12 +82,24 @@ Requirements:
 ```sh
 git clone https://github.com/Sammy-Sekhon/lyric-agent.git
 cd lyric-agent
-cp .env.example .env
+python3 -m lyric_agent.server
 ```
 
-The core app uses only the Python standard library, so no `pip install` is needed to start it.
+The core app uses only the Python standard library, so no `pip install` is needed to start it. Open <http://127.0.0.1:8765/>.
 
-### Configure `.env`
+### Add your keys in the app (easiest)
+
+The first time you open the app, a **Settings** window appears; you can reopen it any time with the **Settings** button at the top right.
+
+1. Paste your Azure endpoint, deployment name and API key, and your YouTube API key. Where to find each one is described below and in the window itself.
+2. Click **Save & test**. The app saves the keys and tries each service once. It then says whether each key works, or what is wrong: for example a refused key, or a deployment name that doesn't exist at that endpoint.
+3. That's it. No restart is needed.
+
+The keys are written to a `.env` file in the app folder on your computer. Only you can read that file, and git ignores it. Keys are sent only to Azure and Google, and the app never shows a saved key again. To change one, paste the new key; to keep it, leave the box empty. You only need the YouTube key for "Find, play & translate". Without it you can still translate your own audio files.
+
+### Or edit `.env` by hand
+
+If you prefer, copy `.env.example` to `.env` and fill it in, then restart the server. The same file also holds the optional settings below.
 
 | Setting | Needed for | How to get it |
 |---|---|---|
@@ -95,7 +108,7 @@ The core app uses only the Python standard library, so no `pip install` is neede
 | `LOCAL_MODEL`, `OLLAMA_URL` | Offline model option | Install [Ollama](https://ollama.com), then `ollama pull gemma4:12b` |
 | `YOUTUBE_AUDIO_DOWNLOAD` | Letting the transcriber listen to a YouTube song | Leave at `0` unless you accept that downloading is outside YouTube's terms. Playback never needs it |
 
-`.env` is ignored by git; never commit it.
+`.env` is ignored by git; never commit it. Settings you set before starting the server (environment variables) take priority over the file.
 
 ### Optional: on-device listening
 
@@ -124,7 +137,7 @@ Start the server:
 python3 -m lyric_agent.server        # or .venv/bin/python -m lyric_agent.server
 ```
 
-Then open <http://127.0.0.1:8765/>. On macOS you can double-click `Start Lyric Agent.command` instead; it uses `.venv` when present. Stop the server with Ctrl+C.
+Then open <http://127.0.0.1:8765/>. On macOS you can double-click `Start Lyric Agent.command` instead; it uses `.venv` when present. Stop the server with Ctrl+C. If a status chip at the top is orange (for example Azure or YouTube), open **Settings** and add that key.
 
 **Find, play & translate**
 
@@ -181,7 +194,7 @@ What stays local:
 
 - Audio files, vocal stems and transcripts. They are kept in temporary folders or under the ignored `data/` folder.
 - The SQLite library (`data/lyrics.sqlite3`).
-- Your `.env` keys.
+- Your keys, in `.env`, whether you typed them in Settings or in the file.
 
 ## Limitations
 
