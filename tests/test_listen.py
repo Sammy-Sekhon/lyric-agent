@@ -184,8 +184,14 @@ class ListeningAgentTests(unittest.TestCase):
         self.assertEqual(artifact['timing'], 'timed')
         self.assertEqual(artifact['timing_source'], 'aligned')
         self.assertEqual([round(l['start']) for l in artifact['lines']], [9, 14, 19, 25])  # +7 s video intro
-        self.assertEqual(artifact['transcription'], {'model': 'test-whisper', 'language': 'en'})
+        self.assertEqual(artifact['transcription'], {'model': 'test-whisper', 'language': 'en', 'vocals': False})
         self.assertTrue(any(e['kind'] == 'progress' for e in events))
+        # The same transcript times every word, for word-by-word highlighting.
+        self.assertEqual(artifact['words']['coverage'], 1)
+        first = artifact['words']['lines']['L001']
+        self.assertEqual(len(first), len(LINES[0].split()))
+        self.assertAlmostEqual(first[1][0] - first[0][0], 0.4, places=2)
+        self.assertAlmostEqual(first[0][0], artifact['lines'][0]['start'], delta=0.05)
 
     def test_no_lyric_record_is_transcribed_and_inventions_are_rejected(self):
         listener = FakeListener()

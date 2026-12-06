@@ -3,6 +3,7 @@ import {YouTubePlayer,EMBED_REFUSED} from './youtube-player.mjs';
 import {songInfo} from './tags.mjs';
 import {groupLyricResults,selectionMessage} from './results.mjs';
 import {MusicAppPlayer,sameSong} from './music-app-player.mjs';
+import {SetPlayer} from './set-player.mjs';
 
 const $=id=>document.getElementById(id);
 const root=document.documentElement;
@@ -11,7 +12,7 @@ let track=null,selectedLyrics=null,artifact=null,running=false,choosing=false,se
 // Lyric view state.
 let rowsById=new Map(),activeId,nextId,followPausedAt=0,ticking=false;
 const FOLLOW_PAUSE_MS=5000;
-const STEP={search_lyrics:'Searching the lyric catalog',search_music_video:'Looking for a matching recording',select_recording:'Pairing lyrics with a recording',fetch_lyrics:'Fetching lyrics',transcribe_audio:'Listening to the song on this computer',align_lyrics:'Lining the lyrics up with the vocals',segment_transcript:'Writing lyric lines from what was heard',validate_lyrics:'Reading every line',wikipedia_search:'Searching Wikipedia',wikipedia_page:'Reading Wikipedia',validate_translation:'Checking the translation',save_translation:'Saving your translation'};
+const STEP={list_tracks:'Listening to your songs',song_summary:'Reading the lyrics',compare_all:'Comparing every pair of songs',transition_options:'Weighing transitions',choose_transition:'Choosing a transition',validate_set:'Checking the set',save_set:'Naming the set',search_lyrics:'Searching the lyric catalog',search_music_video:'Looking for a matching recording',select_recording:'Pairing lyrics with a recording',fetch_lyrics:'Fetching lyrics',transcribe_audio:'Listening to the song on this computer',align_lyrics:'Lining the lyrics up with the vocals',segment_transcript:'Writing lyric lines from what was heard',validate_lyrics:'Reading every line',wikipedia_search:'Searching Wikipedia',wikipedia_page:'Reading Wikipedia',validate_translation:'Checking the translation',save_translation:'Saving your translation'};
 const TIMING={lrclib:['Synced','Line timestamps from LRCLIB'],aligned:['Auto-synced','Timed by listening to the audio on this computer'],transcribed:['Transcribed','Lyrics and timing heard by on-device speech recognition; expect misheard words'],none:['Unsynced','No timestamps for this recording; lyrics will not follow playback']};
 let localFile=null;
 // Which LLM runs the agents: 'azure' (GPT-6 Luna) or 'local' (open-weight model via Ollama).
@@ -67,10 +68,17 @@ const youtube=new YouTubePlayer($('video'),state=>{if(source===youtube)updatePla
 // The macOS Music app (the user's own Apple Music playback), read through the local server.
 const musicApp=new MusicAppPlayer(()=>api('/api/music/now'),body=>api('/api/music/control',body),
   state=>{if(source===musicApp)updatePlayer(state);renderMusicPanel();},{interval:()=>document.hidden?4000:1000});
+// The AI DJ: the user's own files plus server-rendered transitions, played with Web Audio.
+const djFiles=new Map();  // sha256 -> {file,name,state,detail,facts,artifact_id,error}
+let djSet=null,djIndex=-1,djHandoffRun=0,djQueue=Promise.resolve();
+const setPlayer=new SetPlayer(state=>{if(source===setPlayer)updatePlayer(state);},{
+  loadTrack:async t=>{const f=djFiles.get(t.sha256)?.file;if(!f)throw Error(`Add “${t.file}” in the DJ tab to play this set.`);return f.arrayBuffer();},
+  loadTransition:async url=>{const r=await fetch(url);if(!r.ok)throw Error('A transition could not be loaded.');return r.arrayBuffer();}});
 let source=local;
-const SOURCE_LABEL=new Map([[local,'Your audio'],[youtube,'YouTube'],[musicApp,'Music app']]);
+const SOURCE_LABEL=new Map([[local,'Your audio'],[youtube,'YouTube'],[musicApp,'Music app'],[setPlayer,'DJ set']]);
 function useSource(next){
-  if(source!==next){for(const p of [local,youtube,musicApp])if(p!==next)p.clear();source=next;if(next!==local)$('audio-file').value='';}
+  if(source!==next){for(const p of [local,youtube,musicApp,setPlayer])if(p!==next)p.clear();source=next;if(next!==local)$('audio-file').value='';}
+  $('dj-marks').hidden=next!==setPlayer;if(next!==setPlayer){djSet=null;djIndex=-1;renderDJOrder();}
   $('source-label').textContent=SOURCE_LABEL.get(next);
   syncMusicPolling();updatePlayer(source.snapshot());
 }
@@ -97,7 +105,8 @@ function controls(){
   $('language').disabled=running||!Object.keys(languages).length;
   $('play').disabled=$('position').disabled=!source.track||choosing;
   document.querySelector('.tabs').classList.toggle('running',running);
-  for(const b of document.querySelectorAll('#results button,#library button'))b.disabled=busy;
+  for(const b of document.querySelectorAll('#results button,#library button,#dj-sets button,#dj-tracks button'))b.disabled=busy;
+  djControls();
   if(local.track&&source===local&&!busy&&!track){
     const missing=[!$('title').value.trim()&&'song title',!$('artist').value.trim()&&'artist'].filter(Boolean);
     $('selection').textContent=missing.length?`Add the ${missing.join(' and ')} above to find matching lyrics.`:'Ready: find matching lyrics.';
@@ -109,15 +118,19 @@ function controls(){
 const isLinked=state=>!!artifact?.music&&artifact.music.provider===state.provider&&(artifact.music.id===state.currentId||(artifact.music.alternates||[]).some(a=>a.id===state.currentId)||(state.provider==='apple_music'&&sameSong(artifact.music,state.track)));
 function updatePlayer(state){
   const play=$('play');play.classList.toggle('playing',state.playing);play.setAttribute('aria-label',state.playing?'Pause':'Play');
-  const pos=$('position');pos.max=state.duration||1;
-  if(!pos.matches(':active'))pos.value=state.seconds;
-  pos.style.setProperty('--p',state.duration?Math.min(1,pos.value/state.duration):0);
-  $('elapsed').textContent=time(state.seconds);$('remaining').textContent='-'+time((state.duration||0)-state.seconds);
+  // A DJ set's transport runs on set time; its lyrics follow whichever song is heard.
+  const clock=state.set?{seconds:state.set.seconds,duration:state.set.length}:state;
+  const pos=$('position');pos.max=clock.duration||1;
+  if(!pos.matches(':active'))pos.value=clock.seconds;
+  pos.style.setProperty('--p',clock.duration?Math.min(1,pos.value/clock.duration):0);
+  $('elapsed').textContent=time(clock.seconds);$('remaining').textContent='-'+time((clock.duration||0)-clock.seconds);
+  if(state.set&&djSet&&state.set.index!==djIndex)djHandoff(state.set.index);
   const linked=isLinked(state);
   syncLyrics(state,linked);
   const following={youtube:'Following the YouTube player',apple_music:'Following the Music app'}[state.provider]||'Following your audio';
   const musicHint=artifact?.music?.provider==='apple_music'?(status.apple_music?.available?`Play “${artifact.title}” in the Music app to sync`:'Made with the Music app on a Mac; link a YouTube video to play it here'):null;
   $('playback-note').textContent=state.loading?'Loading…':artifact&&!linked&&musicHint?musicHint:artifact&&!linked&&state.currentId?'This recording isn’t linked to the open translation':artifact&&!linked?(artifact.music?.provider==='local_audio'?'Choose the original audio file to sync':'Open this translation’s recording to sync'):linked&&artifact.timing==='timed'?following:artifact?.timing==='untimed'?'Untimed lyrics — read along at your pace':state.currentId?'Ready':'Choose a song to begin';
+  if(state.set&&djSet)$('playback-note').textContent=state.loading?'Loading the next songs…':djNote(state.set);
   if(state.playing&&!ticking){ticking=true;requestAnimationFrame(tick);}
 }
 // While playing, sample the player every frame so the line progress bar moves smoothly.
@@ -138,10 +151,11 @@ function syncLyrics(raw,linked){
   const resumed=following()&&syncLyrics.paused;syncLyrics.paused=!following();
   if(id!==activeId||next!==nextId){
     const focus=id||next;const index=focus?lines.findIndex(l=>l.id===focus):(timed&&lines.length&&state.seconds>=(lines.at(-1).end??Infinity)?lines.length:-1);
-    lines.forEach((line,i)=>{const row=rowsById.get(line.id);if(!row)return;row.classList.toggle('active',line.id===id);row.classList.toggle('waiting',line.id===next);row.classList.toggle('past',index>=0&&i<index);if(line.id!==id)row.style.removeProperty('--p');});
+    lines.forEach((line,i)=>{const row=rowsById.get(line.id);if(!row)return;row.classList.toggle('active',line.id===id);row.classList.toggle('waiting',line.id===next);row.classList.toggle('past',index>=0&&i<index);if(line.id!==id){row.style.removeProperty('--p');clearWords(row);}});
     activeId=id;nextId=next;
     if(focus&&following())scrollToLine(focus);
   }else if(resumed&&(id||next))scrollToLine(id||next);
+  if(id)lightWords(rowsById.get(id),state.seconds);
   if(id){const line=lines.find(l=>l.id===id);rowsById.get(id)?.style.setProperty('--p',Math.min(1,Math.max(0,(state.seconds-line.start)/Math.max(.1,line.end-line.start))).toFixed(4));}
   $('resync').hidden=!(timed&&!following()&&(id||next));
 }
@@ -160,7 +174,7 @@ function setHeading(title,artist,kicker='Lyric Agent'){$('song-title').textConte
 function stage(...children){document.querySelector('.stage').classList.remove('bare');const box=$('lyric-lines');rowsById=new Map();activeId=nextId=undefined;box.classList.add('is-empty');box.classList.remove('untimed');box.replaceChildren(...children);$('resync').hidden=true;}
 const DEFAULT_PROVENANCE='Lyrics from LRCLIB · translations saved locally · audio never downloaded.';
 function welcome(){
-  $('offset').hidden=true;$('link-video').hidden=true;$('link-form').hidden=true;$('roman-toggle').hidden=true;
+  $('offset').hidden=true;$('time-words').hidden=true;$('link-video').hidden=true;$('link-form').hidden=true;$('roman-toggle').hidden=true;
   $('provenance').textContent=DEFAULT_PROVENANCE;
   root.style.setProperty('--h1',258);root.style.setProperty('--h2',316);root.style.setProperty('--h3',196);
   setHeading('Every line, understood.','Translations that move with the music.');$('timing-status').hidden=true;
@@ -171,9 +185,9 @@ function welcome(){
   stage(box);document.querySelector('.stage').classList.add('bare');
 }
 function notice(title,text){const box=element('div',null,'notice');box.append(element('h2',title),element('p',text));stage(box);}
-function progressView(title,artist,target){
-  theme(title+'\u0000'+artist);setHeading(title,artist,`Translating into ${target}`);$('timing-status').hidden=true;
-  const box=element('div',null,'agent-progress');box.append(element('div',null,'spinner'),Object.assign(element('h2','Starting the agent…'),{id:'progress-step'}),element('p',`${modelInfo(chosenModel())?.label||'The agent'} is working. You can start listening as soon as a recording is chosen.`,'sub'),Object.assign(element('ol'),{id:'progress-steps'}));
+function progressView(title,artist,target,kicker=`Translating into ${target}`,note=`${modelInfo(chosenModel())?.label||'The agent'} is working. You can start listening as soon as a recording is chosen.`){
+  theme(title+'\u0000'+artist);setHeading(title,artist,kicker);$('timing-status').hidden=true;
+  const box=element('div',null,'agent-progress');box.append(element('div',null,'spinner'),Object.assign(element('h2','Starting the agent…'),{id:'progress-step'}),element('p',note,'sub'),Object.assign(element('ol'),{id:'progress-steps'}));
   stage(box);
 }
 function renderLyrics(data){
@@ -183,7 +197,9 @@ function renderLyrics(data){
   const lang=languages[data.target]||'';
   for(const line of data.lines){
     const row=element('div',null,'lyric');row.dataset.id=line.id;
-    const orig=element('p',line.original,'orig');orig.dir='auto';
+    const times=data.timing==='timed'&&data.words?.lines?.[line.id];
+    const orig=times?wordLine(line.original,times):element('p',line.original,'orig');orig.dir='auto';
+    if(orig.words)row.words=orig.words;
     const trans=element('p',line.translation,'trans');trans.dir='auto';trans.lang=lang;
     // Latin-script readings (romanization), filled in by applyRoman when available.
     row.append(orig,element('p','','roman roman-orig'),trans,element('p','','roman roman-trans'));
@@ -196,9 +212,26 @@ function renderLyrics(data){
   }
   box.scrollTop=0;
 }
+// Karaoke: each word of the original is a span with its own timing (see words.py).
+function wordLine(text,times){
+  const p=element('p',null,'orig words'),spans=[];
+  for(const part of text.split(/(\s+)/)){if(!part)continue;if(/^\s+$/.test(part)){p.append(part);continue;}const w=element('span',part,'w');spans.push(w);p.append(w);}
+  if(spans.length!==times.length)return element('p',text,'orig');  // never mis-assign timings
+  p.words={spans,times,lit:-1};return p;
+}
+function lightWords(row,seconds){
+  const w=row?.words;if(!w)return;
+  let k=0;while(k<w.times.length&&w.times[k][0]<=seconds)k++;  // words begun
+  if(k!==w.lit){w.spans.forEach((s,i)=>{s.classList.toggle('on',i<k-1||(i===k-1&&seconds>=w.times[i][1]));s.classList.toggle('now',i===k-1&&seconds<w.times[i][1]);});w.lit=k;}
+  const cur=w.spans[k-1];
+  if(cur?.classList.contains('now')){const [a,b]=w.times[k-1];const f=Math.min(1,(seconds-a)/Math.max(.05,b-a));cur.style.setProperty('--wp',f.toFixed(3));if(f>=1){cur.classList.replace('now','on');}}
+}
+function clearWords(row){const w=row?.words;if(!w||w.lit===-1)return;for(const s of w.spans)s.classList.remove('on','now');w.lit=-1;}
 async function seekToLine(line){
   const state=source.snapshot();if(!isLinked(state)){message('Load this translation’s recording first.','info');return;}
-  followPausedAt=0;source.seek(Math.max(0,line.start+lyricOffset()));
+  followPausedAt=0;
+  if(source===setPlayer)setPlayer.seekTrack(djIndex,Math.max(0,line.start+lyricOffset()));
+  else source.seek(Math.max(0,line.start+lyricOffset()));
   if(!state.playing){try{await source.toggle();}catch(e){message(e.message);}}
 }
 const timingSource=data=>data.timing_source||(data.timing==='timed'?'lrclib':'none');
@@ -213,7 +246,7 @@ function showArtifact(data){
   setHeading(data.title,data.artist,`${data.target}${data.album?' · '+data.album:''}`);
   const [label,detail]=TIMING[timingSource(data)]||TIMING.none;const pill=$('timing-status');pill.hidden=false;pill.textContent=label;pill.title=data.timing_note||detail;pill.dataset.source=timingSource(data);
   renderLyrics(data);$('provenance').textContent=provenance(data);
-  renderOffset();$('link-video').hidden=false;$('link-form').hidden=true;
+  renderOffset();$('link-video').hidden=false;$('link-form').hidden=true;renderWordsButton();
   renderRomanToggle();ensureRomanization();
   $('link-video').textContent=data.music?.provider==='youtube'?'Use another YouTube video':'Link YouTube video';
   for(const b of document.querySelectorAll('#library .saved'))b.classList.toggle('current',b.dataset.id===data.id);
@@ -559,8 +592,11 @@ $('link-form').onsubmit=async e=>{
 
 /* ---------- Library and startup ---------- */
 async function library(){
-  const {artifacts}=await api('/api/library');$('library').replaceChildren();
-  if(!artifacts.length)$('library').append(element('p','No translations yet. Your saved songs will appear here.','hint'));
+  const q=$('lib-q').value.trim(),asked=++library.seq;
+  const {artifacts}=await api('/api/library'+(q?'?q='+encodeURIComponent(q):''));
+  if(asked!==library.seq)return;  // a newer search already answered
+  $('library').replaceChildren();
+  if(!artifacts.length)$('library').append(element('p',q?`No saved songs match “${q}”.`:'No translations yet. Your saved songs will appear here.','hint'));
   for(const item of artifacts){
     const b=element('button',null,'saved');b.type='button';b.dataset.id=item.id;
     const tile=element('span',initials(item.title),'tile');const [h1,h2]=hues(item.title+'\u0000'+item.artist);tile.style.background=`linear-gradient(135deg,hsl(${h1} 75% 55%),hsl(${h2} 70% 42%))`;
@@ -568,13 +604,51 @@ async function library(){
     const timingLabel={aligned:' · auto-synced',transcribed:' · transcribed',none:' · unsynced'}[item.timing_source||(item.timing==='timed'?'lrclib':'none')]||'';
     b.append(tile,element('strong',item.title),element('small',`${item.artist} · ${item.target} · ${where}${timingLabel}${item.model?.startsWith('ollama/')?' · '+modelLabel(item.model):''}`));
     b.classList.toggle('current',item.id===artifact?.id);
-    b.onclick=async()=>{try{message();await openArtifact(await api('/api/library/'+item.id));}catch(e){message(e.message);}};
+    if(item.match){const m=element('small',`“${item.match.text}”`,'match');m.dir='auto';b.append(m);}
+    b.onclick=async()=>{try{message();await openArtifact(await api('/api/library/'+item.id));if(item.match)showFound(item.match.line_id);}catch(e){message(e.message);}};
     const row=element('div',null,'saved-row');row.dataset.id=item.id;
     const remove=element('button','×','remove');remove.type='button';remove.title='Remove from library';remove.setAttribute('aria-label',`Remove ${item.title} (${item.target}) from library`);
     remove.onclick=()=>confirmRemove(remove,item);
     row.append(b,remove);$('library').append(row);
   }
   controls();
+}
+/* ---------- Word-by-word timing (on-device listening) ---------- */
+const timingWords=new Set();  // artifact ids being timed
+function canTimeWords(data){
+  const p=data?.music?.provider;
+  return !!data&&data.timing==='timed'&&!data.words?.lines&&canListen()&&(p==='local_audio'||(p==='youtube'&&!!status.transcription?.youtube_audio));
+}
+function renderWordsButton(){
+  const b=$('time-words'),busy=timingWords.has(artifact?.id);
+  b.hidden=!canTimeWords(artifact)&&!busy;b.disabled=busy;b.textContent=busy?'Listening…':'Word by word';
+}
+$('time-words').onclick=async()=>{
+  const data=artifact;if(!canTimeWords(data)||timingWords.has(data.id))return;
+  timingWords.add(data.id);renderWordsButton();message();
+  try{
+    if(data.music.provider==='local_audio'&&local.track?.id===data.music.id)await shareAudio();
+    const res=await api('/api/words',{artifact_id:data.id});
+    let saved=res.words?{...data,words:res.words}:null;
+    if(!saved){
+      const job=await watchJob(res.job_id,e=>{if(e.kind==='progress'&&artifact?.id===data.id)$('time-words').textContent=e.message.startsWith('Listening')?e.message.replace(/ of .*/,''):'Listening…';},()=>{});
+      if(job.status!=='complete')throw Error(job.error||'Word timing failed.');
+      saved=job.artifact;
+    }
+    const n=Object.keys(saved.words.lines).length;
+    if(artifact?.id===data.id){showArtifact(saved);message(`Word timing ready for ${n} of ${saved.words.timed_lines} lines${saved.words.vocals?' (vocals isolated first)':''}.`,'info');}
+  }catch(e){message(`Word by word: ${e.message}`);}
+  finally{timingWords.delete(data.id);if(artifact?.id===data.id)renderWordsButton();}
+};
+
+library.seq=0;
+let searchTimer;
+$('lib-q').addEventListener('input',()=>{clearTimeout(searchTimer);searchTimer=setTimeout(()=>library().catch(e=>message(e.message)),180);});
+$('lib-q').addEventListener('keydown',e=>{if(e.key==='Escape'&&e.target.value){e.target.value='';library().catch(()=>{});}e.stopPropagation();});
+// A search that matched a lyric opens the song at that line.
+function showFound(id){
+  const row=rowsById.get(id);if(!row)return;
+  followPausedAt=Date.now();scrollToLine(id);row.classList.remove('found');void row.offsetWidth;row.classList.add('found');
 }
 // Two clicks to delete: the first arms the button for a few seconds, the second removes.
 function confirmRemove(button,item){
@@ -609,6 +683,7 @@ async function refreshStatus(){
   const tx=status.transcription||{};
   chip('whisper-chip',!!tx.available,tx.available?`On-device speech recognition: ${tx.model}${tx.youtube_audio?' · can listen to YouTube songs':' · YouTube listening off'}`:'Install requirements-audio.txt to enable on-device transcription');
   $('music-mode').hidden=!status.apple_music?.available;
+  if(!status.dj?.available)$('dj-note').textContent='The AI DJ needs the optional packages: .venv/bin/pip install -r requirements-dj.txt, then restart the server.';
   $('discover-note').textContent=!status.youtube_configured?'Add a free YOUTUBE_API_KEY to .env and restart to let the agent find songs. You can still use your own audio file below.'
     :quota.exhausted?'YouTube’s search limit is reached for now, so the agent will only look on the artist’s official YouTube channel (that needs no search quota). Saved songs and your own audio still work.'
     :tx.available&&tx.youtube_audio?'The agent finds the lyrics and a matching recording, then translates. If the lyrics are unsynced or missing, it listens to the song on this computer to time or transcribe them.'
@@ -624,8 +699,121 @@ async function init(){
     renderModels();  // also renders the languages the chosen model supports
     $('language').addEventListener('change',()=>store.set('lyric-language',$('language').value));
     await library();
+    if(status.dj?.available)await djSavedSets();
   }catch(e){message(e.message);}
   finally{controls();}
 }
-window.addEventListener('beforeunload',()=>{local.clear();youtube.clear();musicApp.clear();});
+window.addEventListener('beforeunload',()=>{local.clear();youtube.clear();musicApp.clear();setPlayer.clear();});
+
+/* ---------- AI DJ ---------- */
+const djArtifacts=new Map();
+const MIX_LABEL={bass_swap:'Bass swap',stem_swap:'Harmony swap',echo_out:'Echo out'};
+async function sha256(file){return [...new Uint8Array(await crypto.subtle.digest('SHA-256',await file.arrayBuffer()))].map(b=>b.toString(16).padStart(2,'0')).join('');}
+function djControls(){
+  const entries=[...djFiles.values()],ready=entries.filter(e=>e.state==='ready').length,busy=entries.some(e=>['hashing','uploading','analyzing'].includes(e.state));
+  $('dj-plan').disabled=running||!status.dj?.available||!modelInfo('azure')?.available||ready<2||busy||ready>12;
+  $('dj-files').disabled=!status.dj?.available||running;
+}
+function renderDJTracks(){
+  $('dj-tracks').replaceChildren(...[...djFiles.entries()].map(([sha,e])=>{
+    const li=element('li',null,['hashing','uploading','analyzing'].includes(e.state)?'busy':e.state==='error'?'error':'');
+    const f=e.facts;
+    const remove=element('button','×','remove');remove.type='button';remove.title='Remove from this set';remove.setAttribute('aria-label',`Remove ${e.name}`);
+    remove.onclick=()=>{djFiles.delete(sha);renderDJTracks();};remove.disabled=running||li.classList.contains('busy');
+    const detail=e.state==='ready'?`${Math.abs(f.bpm_start-f.bpm_end)<1?Math.round(f.bpm):Math.round(f.bpm_start)+'→'+Math.round(f.bpm_end)} BPM · ${f.key} · ${f.length} · ${/^saved/.test(f.lyrics)?(/timed/.test(f.lyrics)?'lyrics synced':'lyrics')+' ✓':'no lyrics saved'}`
+      :e.state==='error'?e.error:e.detail||{hashing:'Reading the file…',uploading:'Sending to the local server…',analyzing:'Analyzing…'}[e.state];
+    li.append(element('strong',f?.title||e.name),remove,element('small',detail));
+    return li;
+  }));
+  djControls();
+}
+async function djProcess(file){
+  const temp=Symbol();djFiles.set(temp,{file,name:file.name,state:'hashing'});renderDJTracks();
+  let sha;
+  try{sha=await sha256(file);}catch{djFiles.delete(temp);message(`Could not read “${file.name}”.`);renderDJTracks();return;}
+  djFiles.delete(temp);
+  if(djFiles.get(sha)?.state==='ready'){djFiles.get(sha).file=file;renderDJTracks();return;}
+  const entry={file,name:file.name,state:'uploading'};djFiles.set(sha,entry);renderDJTracks();
+  try{
+    const response=await fetch('/api/dj/track',{method:'POST',headers:{'Content-Type':'application/octet-stream','X-Lyric-Agent':'1','X-Audio-Sha256':sha,'X-File-Name':encodeURIComponent(file.name)},body:file});
+    const started=await response.json();if(!response.ok)throw Error(started.error||'Upload failed.');
+    entry.state='analyzing';renderDJTracks();
+    const job=await watchJob(started.job_id,()=>{},events=>{const last=events.findLast(e=>e.kind==='progress');if(last&&entry.detail!==last.message){entry.detail=last.message;renderDJTracks();}});
+    if(job.status!=='complete')throw Error(job.error||'Analysis failed.');
+    Object.assign(entry,{state:'ready',facts:job.artifact.facts,artifact_id:job.artifact.artifact_id,detail:null});
+  }catch(e){Object.assign(entry,{state:'error',error:e.message});}
+  renderDJTracks();
+}
+$('dj-files').onchange=()=>{for(const file of $('dj-files').files)djQueue=djQueue.then(()=>djProcess(file));$('dj-files').value='';};
+$('dj-plan').onclick=async()=>{
+  const shas=[...djFiles.entries()].filter(([,e])=>e.state==='ready').map(([sha])=>sha);
+  if(shas.length<2||running)return;
+  running=true;controls();message();$('run-state').textContent='Running';$('events').replaceChildren(element('li','Submitting request…'));
+  setPlayer.clear();progressView('Planning your set',`${shas.length} songs`,null,'AI DJ',`${modelInfo('azure')?.label||'The model'} is ordering your songs and choosing each mix; the server checks every choice, then renders the transitions.`);
+  try{
+    const {job_id}=await api('/api/dj/plan',{tracks:shas,brief:$('dj-brief').value.trim()||null,model:'azure'});
+    const job=await watchJob(job_id);
+    $('run-state').textContent=job.status==='complete'?'Set ready':'Failed';
+    if(job.status==='complete'){await openSet(job.artifact);await djSavedSets();}
+    else{notice('The DJ couldn’t finish',job.error||'Unknown error.');showTab('activity');}
+  }catch(e){$('run-state').textContent='Failed';notice('The DJ couldn’t start',e.message);}
+  finally{running=false;controls();}
+};
+async function openSet(set){
+  youtube.clear();musicApp.clear();$('cover').hidden=false;$('video').hidden=true;
+  djSet=set;djIndex=-1;setPlayer.load(set);useSource(setPlayer);djSet=set;
+  $('dj-set').hidden=false;$('dj-set-title').textContent=set.title;$('dj-set-desc').textContent=set.description;
+  renderDJOrder();
+  $('dj-marks').replaceChildren(...set.transitions.map(t=>{const m=element('span');m.style.left=`${100*t.start/set.length}%`;m.style.width=`${100*(t.end-t.start)/set.length}%`;m.title=`${MIX_LABEL[t.strategy]}: ${t.reason}`;return m;}));
+  $('dj-marks').hidden=false;
+  const missing=set.tracks.filter(t=>!djFiles.get(t.sha256)?.file);
+  if(missing.length)message(`To play this set, add ${missing.map(t=>`“${t.file}”`).join(', ')} in the DJ tab.`,'info');
+  await djHandoff(0);updatePlayer(source.snapshot());
+}
+function renderDJOrder(){
+  if(!djSet){$('dj-set').hidden=true;return;}
+  const items=[];
+  djSet.tracks.forEach((t,k)=>{
+    const li=element('li',null,k===djIndex?'now':'');li.append(element('strong',`${k+1}. ${t.title}`));
+    li.onclick=()=>{setPlayer.seekTrack(k,0);};li.style.cursor='pointer';items.push(li);
+    const mix=djSet.transitions[k];
+    if(mix){const m=element('li',null,'mix');m.append(element('b',MIX_LABEL[mix.strategy]),` · ${mix.reason}`);items.push(m);}
+  });
+  $('dj-order').replaceChildren(...items);
+}
+function djNote(s){
+  const n=djSet.tracks.length,at=s.index+1;
+  if(s.transition!=null)return `Mixing into song ${Math.min(n,s.transition+2)} · ${MIX_LABEL[djSet.transitions[s.transition].strategy].toLowerCase()}`;
+  const next=djSet.transitions.find(t=>t.start>s.seconds);
+  return next?`Song ${at} of ${n} · ${MIX_LABEL[next.strategy].toLowerCase()} in ${time(next.start-s.seconds)}`:`Song ${at} of ${n} · last song`;
+}
+// The stage hands over to the next song's lyrics when its voice takes over.
+async function djHandoff(index){
+  if(!djSet)return;
+  djIndex=index;const run=++djHandoffRun;const t=djSet.tracks[index],n=djSet.tracks.length;
+  setNow(t.title,`${djSet.title} · ${index+1} of ${n}`);renderDJOrder();
+  let data=null;
+  if(t.artifact_id){try{data=djArtifacts.get(t.artifact_id)||await api('/api/library/'+t.artifact_id);djArtifacts.set(t.artifact_id,data);}catch{data=null;}}
+  if(run!==djHandoffRun)return;
+  closeExplain();
+  if(data){showArtifact(data);$('kicker').textContent=`AI DJ · ${index+1} of ${n} · ${data.target}`;$('link-video').hidden=true;}
+  else{
+    artifact=null;theme(t.title+'\u0000'+t.file);setHeading(t.title,t.file,`AI DJ · ${index+1} of ${n}`);$('timing-status').hidden=true;$('link-video').hidden=true;$('roman-toggle').hidden=true;
+    const box=element('div',null,'notice');box.append(element('h2',t.title),element('p','No saved translation for this song yet. Translate it from the Song tab with this file and its lyrics will follow along in your sets.'));stage(box);
+    $('provenance').textContent='AI DJ · your own audio files · transitions rendered on this computer.';
+  }
+  const box=$('lyric-lines');box.classList.remove('handoff');void box.offsetWidth;box.classList.add('handoff');
+}
+async function djSavedSets(){
+  const {sets}=await api('/api/dj/sets');
+  if(!sets.length){$('dj-sets').replaceChildren(element('p','No sets yet.','hint'));return;}
+  $('dj-sets').replaceChildren(...sets.map(item=>{
+    const b=element('button',null,'saved');b.type='button';
+    const tile=element('span',initials(item.title),'tile');const [h1,h2]=hues(item.title);tile.style.background=`linear-gradient(135deg,hsl(${h1} 75% 55%),hsl(${h2} 70% 42%))`;
+    b.append(tile,element('strong',item.title),element('small',`${item.tracks.length} songs · ${time(item.length)} · ${item.tracks.map(t=>t.title).join(' → ')}`));
+    b.onclick=async()=>{try{message();await openSet(await api('/api/dj/sets/'+item.id));}catch(e){message(e.message);}};
+    return b;
+  }));
+  controls();
+}
 init();

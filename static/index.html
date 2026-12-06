@@ -35,6 +35,7 @@
     <nav class="tabs" role="tablist" aria-label="Panels">
       <button role="tab" id="tab-song" aria-controls="panel-song" aria-selected="true" data-tab="song">Song</button>
       <button role="tab" id="tab-library" aria-controls="panel-library" aria-selected="false" data-tab="library">Library</button>
+      <button role="tab" id="tab-set" aria-controls="panel-set" aria-selected="false" data-tab="set">DJ</button>
       <button role="tab" id="tab-activity" aria-controls="panel-activity" aria-selected="false" data-tab="activity">Agent<b class="live-dot" aria-hidden="true"></b></button>
     </nav>
 
@@ -80,7 +81,33 @@
     </section>
 
     <section class="card panel" id="panel-library" role="tabpanel" aria-labelledby="tab-library" hidden>
+      <div class="lib-search">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+        <input type="search" id="lib-q" placeholder="Search songs, artists or lyrics" aria-label="Search your library" autocomplete="off" spellcheck="false">
+      </div>
       <div id="library"><p class="hint">No translations yet.</p></div>
+    </section>
+
+    <section class="card panel" id="panel-set" role="tabpanel" aria-labelledby="tab-set" hidden>
+      <p id="dj-note" class="hint dj-intro">Pick a few of your own songs. The AI DJ orders them and mixes each one into the next with the singers never talking over each other. Files stay on this computer.</p>
+      <label for="dj-files">Songs</label>
+      <input id="dj-files" type="file" multiple accept="audio/*,.mp3,.m4a,.wav,.ogg,.flac,.aac" aria-describedby="dj-note">
+      <ol id="dj-tracks" class="dj-tracks" aria-live="polite"></ol>
+      <label for="dj-brief">The vibe (optional)</label>
+      <textarea id="dj-brief" rows="2" maxlength="500" placeholder="e.g. start mellow, build up, end on something reflective"></textarea>
+      <button type="button" id="dj-plan" class="primary" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.9 5.6L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.4z"/></svg>
+        Plan &amp; mix my set
+      </button>
+      <div id="dj-set" class="dj-set" hidden>
+        <h3 id="dj-set-title"></h3>
+        <p id="dj-set-desc" class="hint"></p>
+        <ol id="dj-order" class="dj-order"></ol>
+      </div>
+      <details id="dj-saved" class="dj-saved">
+        <summary>Saved sets</summary>
+        <div id="dj-sets"><p class="hint">No sets yet.</p></div>
+      </details>
     </section>
 
     <section class="card panel" id="panel-activity" role="tabpanel" aria-labelledby="tab-activity" hidden>
@@ -102,6 +129,7 @@
       <div class="stage-tools">
         <span id="timing-status" class="pill" hidden></span>
         <button type="button" id="link-video" class="ghost small" hidden>Link YouTube video</button>
+        <button type="button" id="time-words" class="ghost small" hidden title="Listen to the song on this computer and highlight each word as it is sung">Word by word</button>
         <div class="segmented reading-toggle" id="roman-toggle" role="group" aria-label="Reading aid for non-Latin scripts (R cycles)" hidden>
           <button type="button" data-style="off" aria-pressed="true" title="Script only">Script</button>
           <button type="button" data-style="romanized" aria-pressed="false" title="Everyday romanization, as fans write lyrics online">Romanized</button>
@@ -161,7 +189,10 @@
         </div>
         <div class="bar-row">
           <output id="elapsed">0:00</output>
-          <input id="position" type="range" min="0" max="1" step="0.05" value="0" disabled aria-label="Playback position">
+          <span class="scrub-track">
+            <input id="position" type="range" min="0" max="1" step="0.05" value="0" disabled aria-label="Playback position">
+            <span id="dj-marks" class="dj-marks" aria-hidden="true" hidden></span>
+          </span>
           <output id="remaining">0:00</output>
         </div>
       </div>

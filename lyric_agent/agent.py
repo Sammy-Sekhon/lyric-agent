@@ -23,6 +23,7 @@ from .align import align_lines, to_lrc
 from .core import lyric_line_counts, parse_lyrics, strip_timing, validate_translation
 from .matching import normalized
 from .providers import ProviderError, QuotaExceeded
+from .words import word_timing
 
 PROMPT_VERSION = 'v3-compact'  # v3: save without re-sending, compact tool results (prompt edits since are translation-neutral)
 TRANSLATE_RULES = '''Read the complete song as context. Translate into the requested language, preserving
@@ -766,7 +767,8 @@ class Agent:
             raise ValueError(f'{exc} Keep the lyrics untimed.') from None
         record = dict(record, syncedLyrics=to_lrc(texts, aligned['starts'], aligned['ends'], duration),
                       duration=duration, timing_source='aligned', timing_coverage=round(aligned['coverage'], 3),
-                      transcription={'model': self.listener.model, 'language': transcript['language']})
+                      transcription=self._heard_by(transcript))
+        self._attach_words(record, transcript)
         if record.get('music'):
             record['music'] = dict(record['music'], alternates=[])  # alternates may have other offsets
         state['record'], state['lines'], state['validated'] = record, None, None
@@ -775,6 +777,23 @@ class Agent:
                  'coverage': round(aligned['coverage'], 2),
                  'note': 'Unmatched lines were placed between matched neighbours (estimated).'},
                 f'{anchored}/{len(texts)} lines matched ({aligned["coverage"]:.0%})')
+
+    def _heard_by(self, transcript):
+        return {'model': self.listener.model, 'language': transcript['language'],
+                'vocals': bool(transcript.get('vocals'))}
+
+    @staticmethod
+    def _attach_words(record, transcript):
+        """Word-by-word timing from the same transcript, for karaoke highlighting."""
+        try:
+            lines, _ = parse_lyrics(record)
+            words = word_timing(lines, transcript['words'], {'source': 'transcript', 'model': transcript.get('model'),
+                                                             'language': transcript['language'],
+                                                             'vocals': bool(transcript.get('vocals'))})
+        except ValueError:
+            return
+        if words['lines']:
+            record['words'] = words
 
     def _segment(self, args, state):
         transcript = state['transcript']
@@ -821,7 +840,8 @@ class Agent:
                            'trackName': state['title'], 'artistName': state['artist'], 'albumName': '',
                            'duration': duration, 'syncedLyrics': lrc, 'plainLyrics': None, 'source_url': None,
                            'timing_source': 'transcribed', 'music': music,
-                           'transcription': {'model': self.listener.model, 'language': transcript['language']}}
+                           'transcription': self._heard_by(transcript)}
+        self._attach_words(state['record'], transcript)
         state['lines'] = state['validated'] = None
         result = {'valid': True, 'lines': len(rows), 'words_used': used, 'next': 'validate_lyrics'}
         if split:

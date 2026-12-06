@@ -18,7 +18,10 @@ from .agent import Agent, NeedsUserInput, PlaybackGate
 from .matching import match_record
 from .local_audio import LocalLyrics, validate_track
 from .languages import LANGUAGES
-from .listen import Listener, Transcriber, UploadCache, YouTubeAudio
+from .listen import Listener, Transcriber, UploadCache, YouTubeAudio, vocals_available
+from .dj.service import DJService
+from .words import timing_task
+from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -70,6 +73,7 @@ MUSIC = MusicApp()  # macOS Music app (the user's own Apple Music playback); una
 WIKI = Wikipedia()
 UPLOADS = UploadCache()
 LISTENER = Listener(Transcriber(ROOT / 'data' / 'transcripts'), UPLOADS, YouTubeAudio())
+DJ = DJService(STORE, ROOT)  # AI DJ: session-only uploads, derived stems/sets under data/dj
 JOBS = {}
 GATES = {}  # job id -> PlaybackGate (kept out of JOBS, which is serialized to the browser)
 LOCK = threading.Lock()
@@ -126,12 +130,13 @@ class Handler(BaseHTTPRequestHandler):
               '/tags.mjs': ('tags.mjs', 'text/javascript'),
               '/results.mjs': ('results.mjs', 'text/javascript'),
               '/music-app-player.mjs': ('music-app-player.mjs', 'text/javascript'),
+              '/set-player.mjs': ('set-player.mjs', 'text/javascript'),
               '/style.css': ('style.css', 'text/css')}
 
     def respond(self, status, body, mime='application/json'):
         raw = json.dumps(body, ensure_ascii=False).encode() if mime == 'application/json' else body
         self.send_response(status)
-        self.send_header('Content-Type', mime + '; charset=utf-8')
+        self.send_header('Content-Type', mime + ('; charset=utf-8' if mime.startswith(('text/', 'application/')) else ''))
         self.send_header('Content-Length', str(len(raw)))
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
@@ -168,17 +173,29 @@ class Handler(BaseHTTPRequestHandler):
                                           'youtube_quota': VIDEOS.quota() | ({'message': VIDEOS.quota_message()}
                                                                              if VIDEOS.quota()['exhausted'] else {}),
                                           'transcription': {'available': LISTENER.available, 'model': LISTENER.model,
-                                                            'youtube_audio': LISTENER.youtube.enabled},
+                                                            'youtube_audio': LISTENER.youtube.enabled,
+                                                            'vocals': vocals_available()},
+                                          'dj': {'available': DJ.available},
                                           'languages': LANGUAGES, 'lyrics_provider': 'LRCLIB'})
             if route == '/api/music/now':
                 if not MUSIC.available:
                     return self.respond(503, {'error': 'Following the Music app needs macOS with the Music app.'})
                 return self.respond(200, MUSIC.now())
             if route == '/api/library':
-                return self.respond(200, {'artifacts': STORE.list()})
+                query = (parse_qs(parsed.query).get('q') or [''])[0][:100]
+                return self.respond(200, {'artifacts': STORE.list(query or None)})
             if route.startswith('/api/library/'):
                 artifact = STORE.get(route.rsplit('/', 1)[-1])
                 return self.respond(200 if artifact else 404, artifact or {'error': 'Artifact not found.'})
+            if route == '/api/dj/sets':
+                return self.respond(200, {'sets': DJ.list_sets()})
+            match = re.fullmatch(r'/api/dj/sets/([a-f0-9]{16})/t(\d{1,2})\.wav', route)
+            if match:
+                path = DJ.transition_file(match[1], match[2])
+                return self.respond(200, path.read_bytes(), 'audio/wav') if path else self.respond(404, {'error': 'Not found.'})
+            if route.startswith('/api/dj/sets/'):
+                data = DJ.get_set(route.rsplit('/', 1)[-1])
+                return self.respond(200 if data else 404, data or {'error': 'Set not found.'})
             if route.startswith('/api/jobs/'):
                 with LOCK:
                     job = JOBS.get(route.rsplit('/', 1)[-1])
@@ -196,6 +213,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(403, {'error': 'Local application requests only.'})
         if self.path == '/api/audio':
             return self.receive_audio()
+        if self.path == '/api/dj/track':
+            return self.receive_dj_track()
         try:
             size = int(self.headers.get('Content-Length', '0'))
             if not 0 < size < 10000:
@@ -230,6 +249,11 @@ class Handler(BaseHTTPRequestHandler):
                 music = {'provider': 'youtube', 'id': video['video_id'], 'duration': video['duration'],
                          'title': video['title'], 'channel': video['channel'], 'alternates': []}
                 return self.respond(200, {'artifact': STORE.relink(artifact_id, music)})
+            if self.path == '/api/dj/plan':
+                if not DJ.available:
+                    raise Unavailable('The DJ needs the optional packages in requirements-dj.txt.')
+                task = DJ.plan_task(body.get('tracks'), body.get('brief'), pick_model(body))
+                return self.respond(202, {'job_id': start_job(lambda emit, gate: task(emit, gate))})
             if self.path.startswith('/api/library/') and self.path.endswith('/offset'):
                 artifact_id, offset = self.path.split('/')[3], body.get('offset')
                 if not re.fullmatch(r'[a-f0-9]{24}', artifact_id) or type(offset) not in (int, float) or not -30 <= offset <= 30:
@@ -259,6 +283,30 @@ class Handler(BaseHTTPRequestHandler):
                     return self.respond(200, {'explanation': cached})
                 task = lambda emit, gate: Explainer(model, WIKI, STORE, emit).run(artifact, line_id, lookup)
                 return self.respond(202, {'job_id': start_job(task)})
+            if self.path == '/api/words':
+                artifact_id = body.get('artifact_id')
+                if not isinstance(artifact_id, str) or not re.fullmatch(r'[a-f0-9]{24}', artifact_id):
+                    raise ValueError('Choose a saved translation.')
+                artifact = STORE.get(artifact_id)
+                if artifact is None:
+                    return self.respond(404, {'error': 'That translation is not in your library.'})
+                if artifact.get('words'):
+                    return self.respond(200, {'words': artifact['words']})
+                if artifact.get('timing') != 'timed':
+                    raise ValueError('Word timing needs a translation with timed lines.')
+                music = artifact.get('music') or {}
+                if music.get('provider') not in ('local_audio', 'youtube'):
+                    raise ValueError('Word timing listens to the linked recording; the Music app does not share its audio. '
+                                     'Link a YouTube video or use your own audio file.')
+                if not LISTENER.available:
+                    return self.respond(503, {'error': 'On-device listening is not installed (requirements-audio.txt).'})
+                if music.get('provider') == 'local_audio' and not UPLOADS.path(music.get('id', '')):
+                    return self.respond(409, {'error': 'Choose this song’s audio file in the Song tab first, so it can be listened to.',
+                                              'need_audio': True})
+                if music.get('provider') == 'youtube' and not LISTENER.youtube.enabled:
+                    raise ValueError('Listening to YouTube songs is off. Set YOUTUBE_AUDIO_DOWNLOAD=1 in .env, '
+                                     'or link the translation to your own audio file.')
+                return self.respond(202, {'job_id': start_job(timing_task(STORE, LISTENER, artifact))})
             if self.path == '/api/romanize':
                 artifact_id = body.get('artifact_id')
                 if not isinstance(artifact_id, str) or not re.fullmatch(r'[a-f0-9]{24}', artifact_id):
@@ -364,6 +412,23 @@ def _receive_audio(handler):
 Handler.receive_audio = _receive_audio
 
 
+def _receive_dj_track(handler):
+    """A song for the DJ: copied to a session-only temp folder, then analyzed in a job."""
+    if not DJ.available:
+        return handler.respond(503, {'error': 'The DJ needs the optional packages in requirements-dj.txt.'})
+    try:
+        size = int(handler.headers.get('Content-Length', '0'))
+        sha = handler.headers.get('X-Audio-Sha256', '')
+        DJ.receive(handler.rfile, size, sha, unquote(handler.headers.get('X-File-Name', 'audio')))
+        return handler.respond(202, {'job_id': start_job(DJ.analyze_task(sha))})
+    except ValueError as exc:
+        handler.close_connection = True  # body may be partially unread
+        return handler.respond(400, {'error': str(exc)})
+
+
+Handler.receive_dj_track = _receive_dj_track
+
+
 def main():
     port = int(os.getenv('PORT', '8765'))
     server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
@@ -371,7 +436,7 @@ def main():
     print(f'Azure configured: {MODEL.configured}. Local model {LOCAL.tag}: {LOCAL.configured}. '
           f'YouTube search configured: {VIDEOS.configured}. Music app following: {MUSIC.available}.', flush=True)
     print(f'On-device transcription: {LISTENER.available} ({LISTENER.model}). '
-          f'YouTube audio for transcription: {LISTENER.youtube.enabled}.', flush=True)
+          f'YouTube audio for transcription: {LISTENER.youtube.enabled}. DJ: {DJ.available}.', flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

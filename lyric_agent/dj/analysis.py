@@ -133,7 +133,7 @@ def phrases(bars, bars_per_phrase=8):
     return out, offset
 
 
-def analyze(path, lyrics=None, cache_dir=None, refresh=False, progress=lambda message: None):
+def analyze(path, lyrics=None, cache_dir=None, refresh=False, progress=lambda message: None, name=None):
     """Full analysis of one audio file. `lyrics` is an optional list of timed lines
     ({'start', 'end'}); its windows are united with the stem-based vocal activity."""
     import librosa
@@ -145,7 +145,7 @@ def analyze(path, lyrics=None, cache_dir=None, refresh=False, progress=lambda me
     if cached.exists() and not refresh:
         result = json.loads(cached.read_text())
         if result.get('version') == VERSION:
-            return with_lyrics(result, lyrics)
+            return with_lyrics(dict(result, file=name or result['file']), lyrics)
     started = time.monotonic()
     timings = {}
     progress('Loading audio')
@@ -183,7 +183,7 @@ def analyze(path, lyrics=None, cache_dir=None, refresh=False, progress=lambda me
     bars = bar_profile(downbeats, duration, mix_rms, vocals, rate)
     phrase_list, offset = phrases(bars)
     result = {
-        'version': VERSION, 'sha256': sha, 'file': path.name, 'duration': round(duration, 3),
+        'version': VERSION, 'sha256': sha, 'file': name or path.name, 'duration': round(duration, 3),
         'sample_rate': rate, 'bpm': round(bpm, 2), 'beat_tracker': tracker,
         # Tempo where a transition meets the song: its opening and its last 40%.
         'bpm_start': round(theory.run_bpm(runs, 0, max(60.0, duration * 0.2), bpm), 2),

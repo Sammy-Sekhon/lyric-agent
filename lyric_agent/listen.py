@@ -31,6 +31,21 @@ def installed(module):
     return importlib.util.find_spec(module) is not None
 
 
+def vocals_available():
+    """Vocal isolation (Demucs, from requirements-dj.txt) before speech recognition.
+    WHISPER_VOCALS=0 turns it off."""
+    if os.getenv('WHISPER_VOCALS', '1').lower() in ('0', 'false', 'no'):
+        return False
+    return all(installed(m) for m in ('torch', 'demucs', 'librosa', 'soundfile'))
+
+
+def isolate_vocals(path, cache_dir=None, progress=lambda message: None):
+    """Path of the vocal stem of `path` (Demucs htdemucs). Stems of the user's own files are
+    cached with the DJ's (data/dj/<sha256>/stems); pass a temporary cache_dir otherwise."""
+    from .dj import stems
+    return stems.separate(path, stems.fingerprint(path), cache_dir=cache_dir, progress=progress)['vocals']
+
+
 def collapse_loops(words, limit=3):
     """Whisper can loop on music ("la la la la ..."); keep at most `limit` repeats."""
     kept, run = [], 0
@@ -57,8 +72,14 @@ class Transcriber:
         from faster_whisper.tokenizer import _LANGUAGE_CODES
         return set(_LANGUAGE_CODES)
 
+    @property
+    def mode(self):
+        return 'vocals' if vocals_available() else 'mix'
+
     def _cache_file(self, key, language):
-        digest = hashlib.sha256(f'{key}|{self.model_name}|{language or "auto"}'.encode()).hexdigest()[:32]
+        # Transcripts of the isolated vocals are cached apart from older full-mix ones.
+        suffix = '|vocals' if self.mode == 'vocals' else ''
+        digest = hashlib.sha256(f'{key}|{self.model_name}|{language or "auto"}{suffix}'.encode()).hexdigest()[:32]
         return self.cache_dir / f'{digest}.json'
 
     def cached(self, key, language):
@@ -68,7 +89,8 @@ class Transcriber:
         except (OSError, ValueError):
             return None
 
-    def transcribe(self, path, key, language=None, progress=lambda done, total: None):
+    def transcribe(self, path, key, language=None, progress=lambda done, total: None,
+                   notify=lambda text: None, stem_cache=None):
         if not self.available:
             raise ValueError('On-device transcription is not installed (pip install -r requirements-audio.txt).')
         if language and language not in self.languages():
@@ -77,14 +99,25 @@ class Transcriber:
         if hit:
             return hit
         from faster_whisper import WhisperModel
+        vocals = False
+        if self.mode == 'vocals':
+            # Whisper hears far more sung words without the beat (measured: see AGENTS.md).
+            notify('Separating the vocals from the music…')
+            try:
+                path, vocals = isolate_vocals(path, stem_cache), True
+            except Exception as exc:  # recorded in the transcript: vocals=False
+                print(f'Vocal separation failed ({type(exc).__name__}: {exc}); transcribing the full mix.', flush=True)
+                notify('Vocal separation failed; listening to the full mix instead.')
         with self._lock:  # one model, one transcription at a time
             if self._model is None:
                 self._model = WhisperModel(self.model_name, device='cpu', compute_type='int8', cpu_threads=self.threads)
             started = time.monotonic()
             # Settings chosen from measurements on real songs: the speech VAD discards
-            # sung vocals over beats, and temperature fallback mostly adds loops.
+            # sung vocals over beats, but on the isolated vocal stem it only removes the silent
+            # stretches where Whisper would loop or invent words (and is ~40% faster).
+            # Temperature fallback mostly adds loops.
             segments, info = self._model.transcribe(
-                str(path), language=language or None, word_timestamps=True, vad_filter=False,
+                str(path), language=language or None, word_timestamps=True, vad_filter=vocals,
                 condition_on_previous_text=False, beam_size=5, temperature=0.0)
             words, spans = [], []
             for segment in segments:
@@ -100,6 +133,7 @@ class Transcriber:
         result = {'model': self.model_name, 'language': info.language,
                   'language_probability': round(info.language_probability, 2),
                   'duration': round(info.duration, 2), 'seconds': round(time.monotonic() - started, 1),
+                  'vocals': vocals,
                   'words': collapse_loops(words)}
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._cache_file(key, language).write_text(json.dumps(result, ensure_ascii=False))
@@ -214,10 +248,11 @@ class Listener:
             path = self.uploads.path(music['id'])
             if path is None:
                 raise ValueError('The audio file was not shared with the local transcriber. Reselect the file and retry.')
-            return self.transcriber.transcribe(path, key, language, progress)
+            return self.transcriber.transcribe(path, key, language, progress, notify)
         if music['provider'] == 'youtube':
             with tempfile.TemporaryDirectory(prefix='lyric-agent-yt-') as directory:
                 notify('Fetching the audio of the selected video…')
                 path = self.youtube.fetch(music['id'], directory, music.get('duration'))
-                return self.transcriber.transcribe(path, key, language, progress)
+                # Downloaded audio and anything derived from it stay in the temp folder.
+                return self.transcriber.transcribe(path, key, language, progress, notify, stem_cache=directory)
         raise ValueError('This recording cannot be transcribed.')

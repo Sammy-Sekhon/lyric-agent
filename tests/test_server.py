@@ -6,6 +6,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 
 TEMP = tempfile.TemporaryDirectory()
@@ -213,6 +214,94 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.call('/api/romanize', {'artifact_id': '../x'})[0], 400)
         self.assertEqual(self.call('/api/romanize', {'artifact_id': '0' * 24})[0], 404)
         server.STORE.delete(punjabi['id'])
+
+    def test_library_search(self):
+        status, body = self.call('/api/library?q=' + urllib.parse.quote('VENTANA'))  # a lyric line, any case
+        self.assertEqual(status, 200)
+        self.assertEqual(body['artifacts'][0]['match']['line_id'], 'L001')
+        status, body = self.call('/api/library?q=spanish')  # the target language
+        self.assertEqual([a['id'] for a in body['artifacts']], [self.artifact['id']])
+        self.assertNotIn('match', body['artifacts'][0])
+        self.assertEqual(self.call('/api/library?q=zzzz')[1]['artifacts'], [])
+
+    def test_word_timing_route(self):
+        from unittest.mock import patch
+        status, body = self.call('/api/words', {'artifact_id': self.artifact['id']})
+        self.assertEqual(status, 400)  # no recording to listen to (the sample has none)
+        music = {'provider': 'local_audio', 'id': 'a' * 64, 'duration': 24}
+        linked = server.STORE.save(dict(DEMO_RECORD, id='w-x', music=music), 'Spanish', 'test-model', DEMO_TRANSLATIONS)
+        try:
+            with patch.object(type(server.LISTENER), 'available', True), patch.object(server, 'start_job', return_value='job'):
+                status, body = self.call('/api/words', {'artifact_id': linked['id']})
+                self.assertEqual((status, body.get('need_audio')), (409, True))  # file not shared yet
+                with patch.object(server.UPLOADS, 'path', return_value='/tmp/x.mp3'):
+                    self.assertEqual(self.call('/api/words', {'artifact_id': linked['id']}), (202, {'job_id': 'job'}))
+                words = {'lines': {'L001': [[2.0, 2.4]]}, 'coverage': 0.25, 'timed_lines': 4}
+                server.STORE.set_words(linked['id'], words)
+                self.assertEqual(self.call('/api/words', {'artifact_id': linked['id']}), (200, {'words': words}))
+            self.assertEqual(self.call('/api/words', {'artifact_id': 'nope'})[0], 400)
+        finally:
+            server.STORE.delete(linked['id'])
+
+    def test_dj_routes(self):
+        import hashlib
+        import io
+        from unittest import mock
+        from lyric_agent.dj.service import DJService
+        from test_dj_service import stub_renderer
+        from test_dj_setagent import three_tracks
+        fixtures = three_tracks()
+        analyses = {}
+
+        def analyze(path, name=None, progress=lambda m: None):
+            sha = hashlib.sha256(open(path, 'rb').read()).hexdigest()
+            return dict(analyses[sha], file=name, sha256=sha)
+        dj = DJService(server.STORE, TEMP.name, analyze=analyze, renderer=stub_renderer)
+        base = f'http://127.0.0.1:{self.port}'
+        with mock.patch.object(server, 'DJ', dj), mock.patch('lyric_agent.dj.service.available', return_value=True):
+            status, body = self.call('/api/status')
+            self.assertTrue(body['dj']['available'])
+            shas = []
+            for k in range(2):
+                data = f'track {k}'.encode()
+                sha = hashlib.sha256(data).hexdigest()
+                analyses[sha] = fixtures[k]
+                req = urllib.request.Request(base + '/api/dj/track', data=data, headers={
+                    'Content-Type': 'application/octet-stream', 'X-Lyric-Agent': '1', 'X-Audio-Sha256': sha,
+                    'X-File-Name': 'My%20Song%20' + str(k) + '.mp3'})
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    job_id = json.loads(r.read())['job_id']
+                for _ in range(50):
+                    _, job = self.call(f'/api/jobs/{job_id}')
+                    if job['status'] != 'running':
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(job['status'], 'complete', job.get('error'))
+                self.assertEqual(job['artifact']['file'], f'My Song {k}.mp3')
+                shas.append(sha)
+            bad = urllib.request.Request(base + '/api/dj/track', data=b'zz', headers={
+                'Content-Type': 'application/octet-stream', 'X-Lyric-Agent': '1', 'X-Audio-Sha256': 'f' * 64})
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(bad, timeout=5)
+            self.assertEqual(caught.exception.code, 400)
+            status, body = self.call('/api/dj/plan', {'tracks': shas[:1], 'model': 'azure'})
+            self.assertEqual(status, 400)
+            set_id = dj.render({'title': 'S', 'description': '', 'brief': None, 'model': 'm', 'created': 'now',
+                                'metrics': {}, 'tokens': 0, 'seconds': 0,
+                                'tracks': [{'id': f'T{k + 1}', 'sha256': shas[k], 'file': f'f{k}', 'title': f't{k}',
+                                            'artifact_id': None} for k in range(2)],
+                                'transitions': [{'from': 'T1', 'to': 'T2', 'reason': 'r',
+                                                 'plan': __import__('lyric_agent.dj.planner', fromlist=['plan']).plan(fixtures[0], fixtures[1])}]},
+                               [dict(fixtures[k], sha256=shas[k]) for k in range(2)])['id']
+            status, body = self.call('/api/dj/sets')
+            self.assertEqual(body['sets'][0]['id'], set_id)
+            status, body = self.call(f'/api/dj/sets/{set_id}')
+            self.assertEqual(body['transitions'][0]['audio'], f'/api/dj/sets/{set_id}/t0.wav')
+            with urllib.request.urlopen(base + body['transitions'][0]['audio'], timeout=5) as r:
+                self.assertEqual(r.headers['Content-Type'], 'audio/wav')
+                self.assertEqual(r.read(), b'RIFF-fake')
+            self.assertEqual(self.call(f'/api/dj/sets/{set_id}/t9.wav')[0], 404)
+            self.assertEqual(self.call('/api/dj/sets/0000000000000000')[0], 404)
 
     def test_posts_require_the_app_header(self):
         status, _ = self.call('/api/explain', {'artifact_id': 'x', 'line_id': 'L001'}, {'X-Lyric-Agent': '0'})

@@ -3,12 +3,20 @@ import hashlib
 import json
 import math
 import re
+import unicodedata
 import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 STAMP = re.compile(r'\[(\d+):([0-5]\d(?:\.\d{1,3})?)\]')
+
+
+def search_key(text):
+    """Case- and accent-insensitive form for searching ("titi" finds "Tití"). Only used for
+    comparison; stored text keeps its combining marks."""
+    text = unicodedata.normalize('NFKD', ' '.join(str(text).split()).casefold())
+    return ''.join(ch for ch in text if not unicodedata.combining(ch)).strip()
 
 
 def parse_lyrics(record):
@@ -135,7 +143,7 @@ class Store:
                     'album': record.get('albumName', ''), 'duration': record['duration'],
                     'target': target, 'model': model, 'prompt_version': prompt_version, 'music': music,
                     'timing': timing, 'timing_source': timing_source, 'timing_note': notes.get(timing_source, ''),
-                    'transcription': record.get('transcription'),
+                    'transcription': record.get('transcription'), 'words': record.get('words'),
                     'source': {'provider': record.get('provider', 'lrclib'), 'id': record['id'],
                                'url': record.get('source_url'), 'sha256': source_hash},
                     'lines': [dict(line, translation=translated['translation'].strip())
@@ -199,6 +207,16 @@ class Store:
             db.execute('UPDATE artifacts SET payload=? WHERE id=?', (json.dumps(artifact), artifact_id))
         return artifact
 
+    def set_words(self, artifact_id, words):
+        """Attach word-by-word timing (see words.py) to a saved translation."""
+        with self.connect() as db:
+            row = db.execute('SELECT payload FROM artifacts WHERE id=?', (artifact_id,)).fetchone()
+            if row is None:
+                return None
+            artifact = json.loads(row[0]) | {'words': words}
+            db.execute('UPDATE artifacts SET payload=? WHERE id=?', (json.dumps(artifact), artifact_id))
+        return artifact
+
     def delete(self, artifact_id):
         """Remove a saved translation and its cached line explanations. Returns True if it existed."""
         with self.connect() as db:
@@ -231,13 +249,33 @@ class Store:
                        (key, datetime.now(timezone.utc).isoformat(), json.dumps(payload, ensure_ascii=False)))
         return payload
 
-    def list(self):
+    def list(self, query=None, limit=50):
+        """Newest first. With `query`, every saved song whose title, artist, album or language
+        contains it (case- and accent-insensitive), then songs with a lyric line or translation
+        that does, each with the first such line as `match`."""
         with self.connect() as db:
-            rows = db.execute('SELECT payload FROM artifacts ORDER BY created DESC LIMIT 50').fetchall()
+            sql = 'SELECT payload FROM artifacts ORDER BY created DESC'
+            rows = db.execute(sql + ('' if query else ' LIMIT ?'), () if query else (limit,)).fetchall()
+        artifacts = [json.loads(row[0]) for row in rows]
+        needle = search_key(query or '')
+        if needle:
+            by_name, by_line = [], []
+            for a in artifacts:
+                if needle in search_key(' '.join(str(a.get(k) or '') for k in ('title', 'artist', 'album', 'target'))):
+                    by_name.append(a)
+                    continue
+                for line in a.get('lines', []):
+                    hit = next((text for text in (line.get('original'), line.get('translation'))
+                                if text and needle in search_key(text)), None)
+                    if hit:
+                        by_line.append(dict(a, _match={'line_id': line['id'], 'text': hit}))
+                        break
+            artifacts = (by_name + by_line)[:limit]
         return [{k: a[k] for k in ('id', 'title', 'artist', 'target', 'model', 'timing')}
                 | {'playback': (a.get('music') or {}).get('provider'),
                    'timing_source': a.get('timing_source') or ('lrclib' if a['timing'] == 'timed' else 'none')}
-                for a in (json.loads(row[0]) for row in rows)]
+                | ({'match': a['_match']} if '_match' in a else {})
+                for a in artifacts]
 
 
 DEMO_RECORD = {'id': 'original-demo', 'provider': 'fixture', 'trackName': 'Across the Window',
