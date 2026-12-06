@@ -333,6 +333,18 @@ input.needed{border-color:rgba(255,179,138,.55);box-shadow:0 0 0 3px rgba(255,17
 textarea{width:100%;padding:11px 13px;border-radius:12px;border:1px solid var(--hair);background:rgba(255,255,255,.06);font:inherit;font-size:14px;color:inherit;resize:vertical;min-height:52px}
 textarea::placeholder{color:var(--dim)}
 textarea:focus{outline:none;border-color:hsl(var(--h1) 90% 72% / .7);box-shadow:0 0 0 4px hsl(var(--h1) 90% 70% / .18)}
+.dj-mode-toggle{margin-bottom:12px;width:100%}
+.dj-mode-toggle button{flex:1}
+.dj-auto-controls{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
+.dj-auto-controls button{flex:1;min-width:0}
+.dj-order li small{display:block;font-size:12px;color:var(--muted);margin-top:2px}
+.dj-stage-queue{list-style:none;margin:18px 0 0;padding:0;display:grid;gap:8px}
+.dj-stage-queue li{padding:12px 14px;border-radius:14px;background:var(--fill);border:1px solid var(--hair);cursor:pointer;transition:background .15s,border-color .15s}
+.dj-stage-queue li:hover{background:var(--fill-2)}
+.dj-stage-queue li.now{background:var(--fill-2);border-color:var(--accent);box-shadow:inset 3px 0 0 var(--accent)}
+.dj-stage-queue li strong{display:block;font-size:15px}
+.dj-stage-queue li .dj-stage-meta{font-size:13px;color:var(--muted);margin-top:2px}
+.dj-stage-queue li .dj-stage-reason{font-size:13px;color:var(--text);opacity:.85;margin-top:6px}
 .dj-intro{margin-top:0}
 input[type=file]{max-width:100%;font-size:13px;color:var(--muted)}
 .dj-tracks,.dj-order{list-style:none;margin:10px 0 0;padding:0;display:grid;gap:6px}
