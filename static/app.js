@@ -12,7 +12,7 @@ let track=null,selectedLyrics=null,artifact=null,running=false,choosing=false,se
 // Lyric view state.
 let rowsById=new Map(),activeId,nextId,followPausedAt=0,ticking=false;
 const FOLLOW_PAUSE_MS=5000;
-const STEP={list_tracks:'Listening to your songs',song_summary:'Reading the lyrics',compare_all:'Comparing every pair of songs',transition_options:'Weighing transitions',choose_transition:'Choosing a transition',validate_set:'Checking the set',save_set:'Naming the set',search_lyrics:'Searching the lyric catalog',search_music_video:'Looking for a matching recording',select_recording:'Pairing lyrics with a recording',fetch_lyrics:'Fetching lyrics',transcribe_audio:'Listening to the song on this computer',align_lyrics:'Lining the lyrics up with the vocals',segment_transcript:'Writing lyric lines from what was heard',validate_lyrics:'Reading every line',wikipedia_search:'Searching Wikipedia',wikipedia_page:'Reading Wikipedia',validate_translation:'Checking the translation',save_translation:'Saving your translation'};
+const STEP={find_track:'Finding a playable song',validate_playlist:'Checking the playlist',save_playlist:'Saving the playlist',list_tracks:'Listening to your songs',song_summary:'Reading the lyrics',compare_all:'Comparing every pair of songs',transition_options:'Weighing transitions',choose_transition:'Choosing a transition',validate_set:'Checking the set',save_set:'Naming the set',search_lyrics:'Searching the lyric catalog',search_music_video:'Looking for a matching recording',select_recording:'Pairing lyrics with a recording',fetch_lyrics:'Fetching lyrics',transcribe_audio:'Listening to the song on this computer',align_lyrics:'Lining the lyrics up with the vocals',segment_transcript:'Writing lyric lines from what was heard',validate_lyrics:'Reading every line',wikipedia_search:'Searching Wikipedia',wikipedia_page:'Reading Wikipedia',validate_translation:'Checking the translation',save_translation:'Saving your translation'};
 const TIMING={lrclib:['Synced','Line timestamps from LRCLIB'],aligned:['Auto-synced','Timed by listening to the audio on this computer'],transcribed:['Transcribed','Lyrics and timing heard by on-device speech recognition; expect misheard words'],none:['Unsynced','No timestamps for this recording; lyrics will not follow playback']};
 let localFile=null;
 // Which LLM runs the agents: 'azure' (GPT-6 Luna) or 'local' (open-weight model via Ollama).
@@ -64,13 +64,14 @@ const initials=text=>(text||'♪').split(/\s+/).filter(Boolean).slice(0,2).map(w
 
 // Exactly one player is the active clock: the local file or the YouTube embed.
 const local=new LocalPlayer($('audio'),state=>{if(source===local)updatePlayer(state);},message);
-const youtube=new YouTubePlayer($('video'),state=>{if(source===youtube)updatePlayer(state);},message);
+const youtube=new YouTubePlayer($('video'),state=>{if(source===youtube)updatePlayer(state);},err=>{if(autoDjSet&&source===youtube)onAutoDJError(err);else message(err);},{onEnded:()=>onAutoDJEnded()});
 // The macOS Music app (the user's own Apple Music playback), read through the local server.
 const musicApp=new MusicAppPlayer(()=>api('/api/music/now'),body=>api('/api/music/control',body),
   state=>{if(source===musicApp)updatePlayer(state);renderMusicPanel();},{interval:()=>document.hidden?4000:1000});
 // The AI DJ: the user's own files plus server-rendered transitions, played with Web Audio.
 const djFiles=new Map();  // sha256 -> {file,name,state,detail,facts,artifact_id,error}
 let djSet=null,djIndex=-1,djHandoffRun=0,djQueue=Promise.resolve();
+let autoDjSet=null,autoDjIndex=-1,autoDjPlayRun=0;
 const setPlayer=new SetPlayer(state=>{if(source===setPlayer)updatePlayer(state);},{
   loadTrack:async t=>{const f=djFiles.get(t.sha256)?.file;if(!f)throw Error(`Add “${t.file}” in the DJ tab to play this set.`);return f.arrayBuffer();},
   loadTransition:async url=>{const r=await fetch(url);if(!r.ok)throw Error('A transition could not be loaded.');return r.arrayBuffer();}});
@@ -79,6 +80,7 @@ const SOURCE_LABEL=new Map([[local,'Your audio'],[youtube,'YouTube'],[musicApp,'
 function useSource(next){
   if(source!==next){for(const p of [local,youtube,musicApp,setPlayer])if(p!==next)p.clear();source=next;if(next!==local)$('audio-file').value='';}
   $('dj-marks').hidden=next!==setPlayer;if(next!==setPlayer){djSet=null;djIndex=-1;renderDJOrder();}
+  if(next!==youtube&&autoDjSet){autoDjSet=null;autoDjIndex=-1;renderAutoDJ();}
   $('source-label').textContent=SOURCE_LABEL.get(next);
   syncMusicPolling();updatePlayer(source.snapshot());
 }
@@ -105,7 +107,7 @@ function controls(){
   $('language').disabled=running||!Object.keys(languages).length;
   $('play').disabled=$('position').disabled=!source.track||choosing;
   document.querySelector('.tabs').classList.toggle('running',running);
-  for(const b of document.querySelectorAll('#results button,#library button,#dj-sets button,#dj-tracks button'))b.disabled=busy;
+  for(const b of document.querySelectorAll('#results button,#library button,#dj-sets button,#dj-auto-sets button,#dj-tracks button'))b.disabled=busy;
   djControls();
   if(local.track&&source===local&&!busy&&!track){
     const missing=[!$('title').value.trim()&&'song title',!$('artist').value.trim()&&'artist'].filter(Boolean);
@@ -131,6 +133,7 @@ function updatePlayer(state){
   const musicHint=artifact?.music?.provider==='apple_music'?(status.apple_music?.available?`Play “${artifact.title}” in the Music app to sync`:'Made with the Music app on a Mac; link a YouTube video to play it here'):null;
   $('playback-note').textContent=state.loading?'Loading…':artifact&&!linked&&musicHint?musicHint:artifact&&!linked&&state.currentId?'This recording isn’t linked to the open translation':artifact&&!linked?(artifact.music?.provider==='local_audio'?'Choose the original audio file to sync':'Open this translation’s recording to sync'):linked&&artifact.timing==='timed'?following:artifact?.timing==='untimed'?'Untimed lyrics — read along at your pace':state.currentId?'Ready':'Choose a song to begin';
   if(state.set&&djSet)$('playback-note').textContent=state.loading?'Loading the next songs…':djNote(state.set);
+  else if(autoDjSet&&source===youtube)$('playback-note').textContent=state.loading?'Loading next song…':`Auto-DJ · Song ${autoDjIndex+1} of ${autoDjSet.tracks.length}`;
   if(state.playing&&!ticking){ticking=true;requestAnimationFrame(tick);}
 }
 // While playing, sample the player every frame so the line progress bar moves smoothly.
@@ -277,12 +280,12 @@ async function checkPlayable(video){
   return verdict;
 }
 async function report(jobId,videoId,verdict){try{await api(`/api/jobs/${jobId}/playback`,{video_id:videoId,...verdict});}catch{}}
-async function probeMany(videos,jobId){
+async function probeMany(videos,jobId,limit=6){
   await probing;useSource(youtube);$('cover').hidden=true;controls();
   let playable=0;
   for(const [i,video] of videos.entries()){
     // Enough confirmed options: report the rest as unchecked instead of probing them all.
-    if(playable>=6&&!verdicts.has(video.id)){await report(jobId,video.id,{playable:null,code:null});continue;}
+    if(playable>=limit&&!verdicts.has(video.id)){await report(jobId,video.id,{playable:null,code:null});continue;}
     setNow('Checking which videos play here…',`${i+1} of ${videos.length} · ${video.channel}`);
     const verdict=await checkPlayable(video);if(verdict.playable)playable++;
     await report(jobId,video.id,verdict);
@@ -298,6 +301,7 @@ async function probeVideo(music,jobId){
   controls();updatePlayer(source.snapshot());
 }
 async function openArtifact(data){
+  autoDjSet=null;autoDjIndex=-1;renderAutoDJ();
   showArtifact(data);
   if(data.music?.provider==='youtube')await playVideo(data.music);
   else if(data.music?.provider==='apple_music'){
@@ -739,6 +743,7 @@ async function init(){
     if(!status.azure_configured&&!status.youtube_configured)openSettings();  // first run: nothing set up yet
     $('language').addEventListener('change',()=>store.set('lyric-language',$('language').value));
     await library();
+    await autoDjSavedSets();
     if(status.dj?.available)await djSavedSets();
   }catch(e){message(e.message);}
   finally{controls();}
@@ -753,6 +758,14 @@ function djControls(){
   const entries=[...djFiles.values()],ready=entries.filter(e=>e.state==='ready').length,busy=entries.some(e=>['hashing','uploading','analyzing'].includes(e.state));
   $('dj-plan').disabled=running||!status.dj?.available||!modelInfo('azure')?.available||ready<2||busy||ready>12;
   $('dj-files').disabled=!status.dj?.available||running;
+  const canAuto=!running&&!!modelInfo(chosenModel())?.available&&!!status.youtube_configured;
+  $('dj-auto-start').disabled=!canAuto||!$('dj-genre').value.trim()||!$('dj-mood').value.trim();
+  $('dj-genre').disabled=$('dj-mood').disabled=$('dj-count').disabled=running;
+  $('dj-auto-prev').disabled=!autoDjSet||autoDjIndex<=0;
+  $('dj-auto-next').disabled=!autoDjSet||autoDjIndex>=autoDjSet.tracks.length-1;
+  $('dj-auto-more').disabled=!canAuto||!autoDjSet;
+  $('dj-auto-note').textContent=!status.youtube_configured?'Open Settings (top right) and add a free YouTube API key to use Auto-DJ.'
+    :'Pick a genre and mood. The DJ agent curates a set of playable YouTube songs and plays them back-to-back automatically.';
 }
 function renderDJTracks(){
   $('dj-tracks').replaceChildren(...[...djFiles.entries()].map(([sha,e])=>{
@@ -854,6 +867,174 @@ async function djSavedSets(){
     b.onclick=async()=>{try{message();await openSet(await api('/api/dj/sets/'+item.id));}catch(e){message(e.message);}};
     return b;
   }));
+  controls();
+}
+/* ---------- Auto-DJ (YouTube, genre + mood) ---------- */
+for(const b of document.querySelectorAll('#dj-mode-toggle button')){
+  b.onclick=()=>{
+    const mode=b.dataset.djMode;
+    for(const other of document.querySelectorAll('#dj-mode-toggle button'))other.setAttribute('aria-pressed',other===b);
+    $('dj-auto-pane').hidden=mode!=='auto';
+    $('dj-local-pane').hidden=mode!=='local';
+  };
+}
+$('dj-genre').addEventListener('input',controls);
+$('dj-mood').addEventListener('input',controls);
+
+function renderAutoDJ(){
+  if(!autoDjSet){$('dj-auto-set').hidden=true;djControls();return;}
+  $('dj-auto-set').hidden=false;
+  $('dj-auto-title').textContent=autoDjSet.title;
+  $('dj-auto-desc').textContent=autoDjSet.description;
+  $('dj-auto-order').replaceChildren(...autoDjSet.tracks.map((t,k)=>{
+    const li=element('li',null,k===autoDjIndex?'now':'');
+    li.append(element('strong',`${k+1}. ${t.title}`),element('small',`${t.artist}${t.duration?` · ${time(t.duration)}`:''}`));
+    li.style.cursor='pointer';
+    li.onclick=()=>autoDjPlay(k,true);
+    return li;
+  }));
+  djControls();
+}
+function renderAutoDJStage(){
+  if(!autoDjSet||autoDjIndex<0)return;
+  const t=autoDjSet.tracks[autoDjIndex],n=autoDjSet.tracks.length;
+  artifact=null;closeExplain();
+  theme(`${t.title}\u0000${t.artist}`);
+  setHeading(t.title,t.artist,`Auto-DJ · ${autoDjSet.genre} · ${autoDjSet.mood} · ${autoDjIndex+1} of ${n}`);
+  $('timing-status').hidden=true;$('link-video').hidden=true;$('time-words').hidden=true;$('roman-toggle').hidden=true;$('offset').hidden=true;
+  const wrap=element('div');
+  const note=element('div',null,'notice');
+  note.append(element('h2',autoDjSet.title),element('p',t.reason||autoDjSet.description));
+  const list=element('ol',null,'dj-stage-queue');
+  autoDjSet.tracks.forEach((item,k)=>{
+    const li=element('li',null,k===autoDjIndex?'now':'');
+    li.append(element('strong',`${k+1}. ${item.title}`),
+      element('div',`${item.artist}${item.duration?` · ${time(item.duration)}`:''}`,'dj-stage-meta'),
+      element('div',item.reason,'dj-stage-reason'));
+    li.onclick=()=>autoDjPlay(k,true);
+    list.append(li);
+  });
+  wrap.append(note,list);
+  stage(wrap);
+  $('provenance').textContent='Auto-DJ · YouTube embedded player · plays back-to-back automatically.';
+}
+async function openAutoDJ(set,startIndex=0){
+  useSource(youtube);
+  autoDjSet=set;autoDjIndex=-1;
+  renderAutoDJ();
+  await autoDjPlay(startIndex,true);
+}
+async function autoDjPlay(index,autoplay=true){
+  if(!autoDjSet||index<0||index>=autoDjSet.tracks.length)return;
+  const run=++autoDjPlayRun;
+  autoDjIndex=index;
+  const t=autoDjSet.tracks[index],n=autoDjSet.tracks.length;
+  setNow(t.title,`${t.artist} · Auto-DJ ${index+1} of ${n}`);
+  $('cover').hidden=true;
+  renderAutoDJ();
+  renderAutoDJStage();
+  try{
+    await youtube.select({id:t.video_id,duration:t.duration,title:t.title,channel:t.channel});
+    if(run!==autoDjPlayRun)return;
+    if(autoplay){try{await youtube.play();}catch{}}
+  }catch(e){
+    if(run!==autoDjPlayRun||/replaced/.test(e.message))return;
+    if(index+1<autoDjSet.tracks.length){
+      message(`Skipped “${t.title}” (${e.message}) — playing next song.`,'info');
+      await autoDjPlay(index+1,true);
+    }else{
+      message(e.message);
+    }
+  }finally{
+    controls();
+    updatePlayer(source.snapshot());
+  }
+}
+function onAutoDJEnded(){
+  if(!autoDjSet||source!==youtube)return;
+  if(autoDjIndex+1<autoDjSet.tracks.length){autoDjPlay(autoDjIndex+1,true);}
+  else{message('End of Auto-DJ set. Click “+ Queue more” to keep playing.','info');}
+}
+function onAutoDJError(err){
+  if(!autoDjSet||source!==youtube){message(err);return;}
+  if(autoDjIndex+1<autoDjSet.tracks.length){
+    message(`Skipping track (${err}) — playing next song.`,'info');
+    autoDjPlay(autoDjIndex+1,true);
+  }else{message(err);}
+}
+$('dj-auto-prev').onclick=()=>{if(autoDjSet&&autoDjIndex>0)autoDjPlay(autoDjIndex-1,true);};
+$('dj-auto-next').onclick=()=>{if(autoDjSet&&autoDjIndex+1<autoDjSet.tracks.length)autoDjPlay(autoDjIndex+1,true);};
+
+async function runAutoDJ({genre,mood,count,append=false}){
+  if(running)return;
+  running=true;controls();message();$('run-state').textContent='Running';$('events').replaceChildren(element('li','Submitting request…'));
+  const keepPlaying=append&&autoDjSet&&source===youtube&&youtube.snapshot().playing;
+  if(!append){
+    autoDjSet=null;autoDjIndex=-1;renderAutoDJ();
+    progressView(`${mood} · ${genre}`,`${count} songs`,null,'Auto-DJ',
+      `${modelInfo(chosenModel())?.label||'The DJ agent'} is picking ${count} songs, verifying playable YouTube uploads, and ordering the set.`);
+  }else{
+    message(`Finding ${count} more ${mood} ${genre} songs…`,'info');
+  }
+  const exclude=append&&autoDjSet?autoDjSet.tracks.map(t=>({video_id:t.video_id,title:t.title,artist:t.artist})):[];
+  try{
+    const {job_id}=await api('/api/dj/auto',{genre,mood,count,model:chosenModel(),exclude,append});
+    const job=await watchJob(job_id,(event,jobId)=>{
+      if(event.kind!=='probe'||!event.videos)return;
+      if(keepPlaying){
+        // Don't interrupt the currently playing song while queuing more tracks.
+        for(const v of event.videos)report(jobId,v.id,{playable:null,code:null});
+      }else{
+        probing=probeMany(event.videos,jobId,event.limit||2);
+      }
+    });
+    $('run-state').textContent={complete:'Ready',needs_input:'Try another prompt'}[job.status]||'Failed';
+    if(job.status==='complete'){
+      if(append&&autoDjSet){
+        const startAt=autoDjSet.tracks.length;
+        autoDjSet={...autoDjSet,tracks:[...autoDjSet.tracks,...job.artifact.tracks]};
+        renderAutoDJ();renderAutoDJStage();
+        message(`Queued ${job.artifact.tracks.length} more songs.`,'info');
+        if(!youtube.snapshot().playing&&autoDjIndex===startAt-1)await autoDjPlay(startAt,true);
+      }else{
+        await openAutoDJ(job.artifact,0);
+        await autoDjSavedSets();
+      }
+    }else{
+      const heading=job.status==='needs_input'?'Try a different genre or mood':'Auto-DJ couldn’t finish';
+      if(append)message(job.error||'Could not queue more songs.');
+      else{notice(heading,job.error||'Unknown error.');showTab('activity');}
+    }
+  }catch(e){
+    $('run-state').textContent='Failed';
+    if(append)message(e.message);
+    else notice('Auto-DJ couldn’t start',e.message);
+  }finally{
+    running=false;refreshStatus().catch(()=>{}).finally(controls);
+  }
+}
+$('dj-auto-form').onsubmit=e=>{
+  e.preventDefault();
+  const genre=$('dj-genre').value.trim(),mood=$('dj-mood').value.trim(),count=Number($('dj-count').value)||5;
+  if(!genre||!mood)return;
+  runAutoDJ({genre,mood,count,append:false});
+};
+$('dj-auto-more').onclick=()=>{
+  if(!autoDjSet)return;
+  runAutoDJ({genre:autoDjSet.genre,mood:autoDjSet.mood,count:Number($('dj-count').value)||5,append:true});
+};
+async function autoDjSavedSets(){
+  try{
+    const {sets}=await api('/api/dj/auto');
+    if(!sets.length){$('dj-auto-sets').replaceChildren(element('p','No Auto-DJ sets yet.','hint'));return;}
+    $('dj-auto-sets').replaceChildren(...sets.map(item=>{
+      const b=element('button',null,'saved');b.type='button';
+      const tile=element('span',initials(item.title),'tile');const [h1,h2]=hues(item.title);tile.style.background=`linear-gradient(135deg,hsl(${h1} 75% 55%),hsl(${h2} 70% 42%))`;
+      b.append(tile,element('strong',item.title),element('small',`${item.tracks.length} songs · ${item.genre} · ${item.mood}`));
+      b.onclick=async()=>{try{message();await openAutoDJ(await api('/api/dj/auto/'+item.id),0);}catch(e){message(e.message);}};
+      return b;
+    }));
+  }catch{}
   controls();
 }
 init();

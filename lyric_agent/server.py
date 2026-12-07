@@ -20,6 +20,7 @@ from .local_audio import LocalLyrics, validate_track
 from .languages import LANGUAGES
 from .listen import Listener, Transcriber, UploadCache, YouTubeAudio, vocals_available
 from .dj.service import DJService
+from .dj.autodj import AutoDJAgent, DEFAULT_TRACKS, MAX_TRACKS, MIN_TRACKS, get_auto_set, list_auto_sets, save_auto_set
 from .words import timing_task
 from . import settings
 from urllib.parse import unquote
@@ -243,6 +244,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200 if artifact else 404, artifact or {'error': 'Artifact not found.'})
             if route == '/api/dj/sets':
                 return self.respond(200, {'sets': DJ.list_sets()})
+            if route == '/api/dj/auto':
+                return self.respond(200, {'sets': list_auto_sets(ROOT)})
+            if route.startswith('/api/dj/auto/'):
+                data = get_auto_set(ROOT, route.rsplit('/', 1)[-1])
+                return self.respond(200 if data else 404, data or {'error': 'Set not found.'})
             match = re.fullmatch(r'/api/dj/sets/([a-f0-9]{16})/t(\d{1,2})\.wav', route)
             if match:
                 path = DJ.transition_file(match[1], match[2])
@@ -310,6 +316,30 @@ class Handler(BaseHTTPRequestHandler):
                     raise Unavailable('The DJ needs the optional packages in requirements-dj.txt.')
                 task = DJ.plan_task(body.get('tracks'), body.get('brief'), pick_model(body))
                 return self.respond(202, {'job_id': start_job(lambda emit, gate: task(emit, gate))})
+            if self.path == '/api/dj/auto':
+                model = pick_model(body)
+                if not VIDEOS.configured:
+                    raise Unavailable('YouTube Data API is not configured. Add YOUTUBE_API_KEY in Settings.')
+                genre = (body.get('genre') or '').strip() if isinstance(body.get('genre'), str) else ''
+                mood = (body.get('mood') or '').strip() if isinstance(body.get('mood'), str) else ''
+                count = body.get('count', DEFAULT_TRACKS)
+                exclude = body.get('exclude') or []
+                append = body.get('append') is True
+                if not genre or len(genre) > 100 or not mood or len(mood) > 100:
+                    raise ValueError('Provide a genre and a mood (each under 100 characters).')
+                if type(count) is not int or not MIN_TRACKS <= count <= MAX_TRACKS:
+                    raise ValueError(f'Choose between {MIN_TRACKS} and {MAX_TRACKS} songs.')
+                if not isinstance(exclude, list) or len(exclude) > 50:
+                    raise ValueError('Invalid exclude list.')
+
+                def auto_task(emit, gate):
+                    playlist = AutoDJAgent(
+                        model, VIDEOS, STORE, emit,
+                        verify=lambda ids: gate.wait_many(ids, timeout=30),
+                    ).run(genre, mood, count=count, exclude=exclude)
+                    return playlist if append else save_auto_set(ROOT, playlist)
+
+                return self.respond(202, {'job_id': start_job(auto_task)})
             if self.path.startswith('/api/library/') and self.path.endswith('/offset'):
                 artifact_id, offset = self.path.split('/')[3], body.get('offset')
                 if not re.fullmatch(r'[a-f0-9]{24}', artifact_id) or type(offset) not in (int, float) or not -30 <= offset <= 30:

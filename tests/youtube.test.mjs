@@ -67,3 +67,12 @@ test('probe confirms playable videos, then pauses, rewinds and unmutes',async()=
   assert.deepEqual(await p.probe(),{playable:true,code:null});
   assert.equal(made[0].state,2);assert.equal(made[0].time,0);assert.equal(made[0].muted,false);
 });
+test('play starts playback and onEnded fires when video state reaches 0',async()=>{
+  const {YT,made}=fakeYT();const host=new Host();const ended=[];
+  const p=new YouTubePlayer(host,()=>{},()=>{},{load:async()=>YT,every:()=>1,stop:()=>{},origin:'http://127.0.0.1:8765',onEnded:t=>ended.push(t)});
+  await p.select(music);
+  await p.play();
+  assert.equal(p.snapshot().playing,true);
+  made[0].state=0;made[0].options.events.onStateChange({data:0});
+  assert.equal(ended.length,1);assert.equal(ended[0].id,music.id);
+});

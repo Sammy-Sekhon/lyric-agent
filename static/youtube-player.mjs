@@ -15,8 +15,8 @@ export function loadYouTubeApi(win=globalThis.window,doc=globalThis.document){
   return apiPromise;
 }
 export class YouTubePlayer{
-  constructor(host,onChange=()=>{},onError=()=>{},{load=loadYouTubeApi,every=(f,ms)=>setInterval(f,ms),stop=id=>clearInterval(id),origin=globalThis.location?.origin}={}){
-    this.host=host;this.onChange=onChange;this.onError=onError;this.load=load;this.every=every;this.stop=stop;this.origin=origin;
+  constructor(host,onChange=()=>{},onError=()=>{},{load=loadYouTubeApi,every=(f,ms)=>setInterval(f,ms),stop=id=>clearInterval(id),origin=globalThis.location?.origin,onEnded=()=>{}}={}){
+    this.host=host;this.onChange=onChange;this.onError=onError;this.load=load;this.every=every;this.stop=stop;this.origin=origin;this.onEnded=onEnded;
     this.player=null;this.track=null;this.loading=false;this.timer=null;this.pending=null;this.duration=0;this.generation=0;this.probing=null;
   }
   snapshot(){
@@ -43,7 +43,7 @@ export class YouTubePlayer{
         this.player=new YT.Player(mount,{videoId:music.id,host:'https://www.youtube-nocookie.com',width:'100%',height:'100%',
           playerVars:{playsinline:1,rel:0,modestbranding:1,origin:this.origin},
           events:{onReady:()=>{ready=true;clearTimeout(timer);resolve();},
-            onStateChange:event=>{if(this.probing&&event?.data===1)this.probing({playable:true,code:null});this.changed();},
+            onStateChange:event=>{if(this.probing&&event?.data===1)this.probing({playable:true,code:null});this.changed();if(!this.probing&&event?.data===0&&this.track)this.onEnded(this.track);},
             onError:event=>{const text=ERRORS[event?.data]||'YouTube could not play this video.';
               if(this.probing)this.probing({playable:false,code:event?.data});
               else if(ready)this.onError(text);else{clearTimeout(timer);reject(Object.assign(Error(text),{code:event?.data}));}}}});
@@ -73,6 +73,11 @@ export class YouTubePlayer{
       this.probing=finish;
       try{p.mute();p.playVideo();}catch{finish({playable:null,code:null});}
     });
+  }
+  async play(){
+    if(!this.track||this.loading)throw Error('No video is loaded yet.');
+    this.player.playVideo();
+    this.changed();
   }
   async toggle(){
     if(!this.track||this.loading)throw Error('No video is loaded yet.');
